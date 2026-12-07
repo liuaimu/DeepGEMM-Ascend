@@ -4,13 +4,16 @@
 
 namespace deep_gemm {
 
-template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kNumCores>
+template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV, uint32_t kNumCores,
+          bool kCacheBounds = false>
 struct MQALogitsScheduler {
     uint32_t current_q_block_idx;
     uint32_t num_q_blocks;
     uint32_t num_q_tokens;
     uint32_t num_kv_tokens;
     uint32_t block_kv_end;
+    uint32_t block_kv_start;
+    bool uniform_bounds;
     __gm__ uint32_t* cu_seq_len_k_start;
     __gm__ uint32_t* cu_seq_len_k_end;
     uint32_t num_heads;
@@ -38,13 +41,22 @@ struct MQALogitsScheduler {
 
         uint32_t start = 0xffffffffu;
         uint32_t end = 0;
+        uint32_t largest_start = 0, smallest_end = 0xffffffffu;
         const uint32_t q_base = q_block_idx * kNumQTokensPerBlock;
         for (uint32_t q_idx = 0; q_idx < kNumQTokensPerBlock; ++q_idx) {
             const uint32_t row_idx = min(q_base + q_idx, num_q_tokens - 1);
             const uint32_t row_start = min(cu_seq_len_k_start[row_idx], num_kv_tokens);
             const uint32_t row_end = min(cu_seq_len_k_end[row_idx], num_kv_tokens);
+            if constexpr (kCacheBounds) {
+                largest_start = max(largest_start, row_start);
+                smallest_end = min(smallest_end, row_end);
+            }
             start = min(start, row_start);
             end = max(end, row_end);
+        }
+        if constexpr (kCacheBounds) {
+            block_kv_start = start;
+            uniform_bounds = largest_start == start && smallest_end == end;
         }
         block_kv_end = end;
         kv_token_base = start / 8 * 8;
@@ -60,9 +72,17 @@ struct MQALogitsScheduler {
     }
     // KV token bounds use global query indices.
     __aicore__ uint32_t get_kv_token_begin(uint32_t q_idx) const {
+        if constexpr (kCacheBounds) {
+            if (uniform_bounds)
+                return block_kv_start;
+        }
         return cu_seq_len_k_start[q_idx];
     }
     __aicore__ uint32_t get_kv_token_end(uint32_t q_idx) const {
+        if constexpr (kCacheBounds) {
+            if (uniform_bounds)
+                return block_kv_end;
+        }
         return cu_seq_len_k_end[q_idx];
     }
     // NOTES: SF strides are in int16_t elements, not bytes.

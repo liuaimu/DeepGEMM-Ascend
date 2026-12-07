@@ -92,11 +92,11 @@ def measure_us(function, iterations):
     return us
 
 
-def benchmark(shape, warmup, rounds, iterations):
+def benchmark(shape, warmup, rounds, iterations, fp4=False):
     import deep_select
 
     rows, keys, heads, dim, k = shape
-    args, lengths = make_case(rows, keys, heads, dim, k)
+    args, lengths = make_case(rows, keys, heads, dim, k, fp4=fp4)
 
     def unfused():
         logits = deep_gemm.fp8_fp4_mqa_logits(*args)
@@ -122,7 +122,7 @@ def benchmark(shape, warmup, rounds, iterations):
     baseline, candidate = map(lambda call: median(timings[call]), (unfused, fused))
     ratio = baseline / candidate
     print(f"rows={rows} keys={keys} heads={heads} dim={dim} k={k} "
-          f"unfused_us={baseline:.3f} fused_us={candidate:.3f} speedup={ratio:.3f}x "
+          f"dtype={'fp4' if fp4 else 'fp8'} unfused_us={baseline:.3f} fused_us={candidate:.3f} speedup={ratio:.3f}x "
           f"target_1.5x={'PASS' if ratio >= 1.5 else 'MISS'}", flush=True)
     return ratio
 
@@ -131,6 +131,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="run one functional case")
     parser.add_argument("--bench", action="store_true", help="run DeepSelect comparisons and timings")
+    parser.add_argument("--fp4", action="store_true", help="benchmark FP4 inputs (default FP8)")
     parser.add_argument("--shape", type=int, nargs=5, metavar=("Q", "KV", "H", "D", "K"),
                         action="append", help="benchmark shape; may be repeated")
     parser.add_argument("--warmup", type=int, default=5)
@@ -146,5 +147,5 @@ if __name__ == "__main__":
                                   (1, 4096, 32, 128, 512),
                                   (128, 8192, 32, 128, 512),
                                   (4096, 8192, 32, 128, 512)]
-        results = [benchmark(case, options.warmup, options.rounds, options.iterations) for case in cases]
+        results = [benchmark(case, options.warmup, options.rounds, options.iterations, options.fp4) for case in cases]
         raise SystemExit(0 if min(results) >= 1.5 else 1)

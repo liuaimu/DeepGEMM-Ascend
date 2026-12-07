@@ -369,6 +369,10 @@ __aicore__ inline void mqa_logits_core_impl(
 
             // Skip score tiles outside all query ranges.
             const auto is_tile_active = [&](uint32_t q_tile_base, uint32_t kv_idx, uint32_t kv_end) __aicore__ -> bool {
+                if constexpr (kOnline) {
+                    if (scheduler.uniform_bounds)
+                        return scheduler.block_kv_start < kv_end && kv_idx < scheduler.block_kv_end;
+                }
                 for (uint32_t q_idx = q_tile_base; q_idx < min(q_tile_base + kNumQTokensPerTile, num_q_tokens_in_block); ++ q_idx) {
                     const uint32_t row = q_base + q_idx;
                     if constexpr (kIsPaged) {
@@ -847,9 +851,16 @@ __aicore__ inline void mqa_logits_core_impl(
                 for (uint32_t tile_idx = 0; tile_idx < (drain ? 1u : num_tiles); ++ tile_idx) {
                     if (!drain) {
                         bool active = false;
-                        for (uint32_t q_token_idx = tile_idx * kNumQTokensPerTile; q_token_idx < min(num_q_tokens, tile_idx * kNumQTokensPerTile + kNumQTokensPerTile); ++ q_token_idx)
-                            active |= kv_idx < scheduler.get_kv_token_end(q_base + q_token_idx)
-                                and scheduler.get_kv_token_begin(q_base + q_token_idx) < kv_idx + actual_kv;
+                        if constexpr (kOnline) {
+                            active = scheduler.uniform_bounds && scheduler.block_kv_start < kv_idx + actual_kv
+                                     && kv_idx < scheduler.block_kv_end;
+                        }
+                        if (!active) {
+                            const uint32_t first = tile_idx * kNumQTokensPerTile;
+                            for (uint32_t r = first; r < min(num_q_tokens, first + kNumQTokensPerTile); ++r)
+                                active |= kv_idx < scheduler.get_kv_token_end(q_base + r)
+                                          && scheduler.get_kv_token_begin(q_base + r) < kv_idx + actual_kv;
+                        }
                         if (!active)
                             continue;
 
@@ -965,7 +976,7 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
         constexpr uint32_t kNumQHTiles = kOnline ? 8u : (kLongRow ? 4u : 8u);
         constexpr uint32_t kRowsPerBlock = kSelect && !kCompact ? 2u : kNumQHTiles * kEffectiveM / kNumHeads;
         const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
-            return MQALogitsScheduler<kRowsPerBlock, kEffectiveN, kNumCores>(
+            return MQALogitsScheduler<kRowsPerBlock, kEffectiveN, kNumCores, kOnline>(
                 core_id, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, kNumHeads);
         };
         mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, kEffectiveN, kEffectiveM, kNumCDStages,
