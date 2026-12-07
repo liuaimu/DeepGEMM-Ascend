@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/mqa_topk_select.hpp>
+#include <deep_gemm/online_select.hpp>
 #include <deep_gemm/scheduler/mqa_logits.hpp>
 #include <deep_gemm/scheduler/paged_mqa_logits.hpp>
 
@@ -68,7 +69,8 @@ __simd_callee__ inline void vf_mqa_logits_store_bf16(
     asc_storealign(dst, src, asc_create_mask_b16(PAT_ALL));
 }
 
-template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries>
+template <uint32_t kPageSize, uint32_t kNumElems, uint32_t kNumHeads, uint32_t SPLIT_KV, uint32_t kNumQueries,
+          uint32_t kKeyStride = 0>
 __simd_vf__ inline void vf_mqa_logits_reduce(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights,
     __ubuf__ bfloat16_t* line,
@@ -112,9 +114,27 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
         }
     }
 
+    vector_uint16_t key_flip, key_zero;
+    if constexpr (kKeyStride) {
+        static_assert(kPageSize == 0);
+        asc_duplicate_scalar(key_flip, uint16_t(0x7fff), mask);
+        asc_duplicate_scalar(key_zero, uint16_t(0), mask);
+    }
     #pragma unroll
     for (uint32_t vec_idx = 0; vec_idx < kNumVecRegs; ++ vec_idx) {
-        if constexpr (kPageSize == 64 and kNumQueries == 2) {
+        if constexpr (kKeyStride) {
+            #pragma unroll
+            for (uint32_t query_idx = 0; query_idx < kNumQueries; ++query_idx) {
+                auto& bits = reinterpret_cast<vector_uint16_t&>(sum[vec_idx][query_idx]);
+                vector_bool negative;
+                vector_uint16_t flip, key;
+                asc_lt_scalar(negative, reinterpret_cast<vector_int16_t&>(bits), int16_t(0), mask);
+                asc_select(flip, key_zero, key_flip, negative);
+                asc_xor(key, bits, flip, mask);
+                asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(line) + query_idx * kKeyStride
+                               + vec_idx * kNumElemsPerVecReg, key, mask);
+            }
+        } else if constexpr (kPageSize == 64 and kNumQueries == 2) {
             vector_bfloat16_t low, high, swapped0, swapped1;
             asc_intlv(low, high, sum[vec_idx][0], sum[vec_idx][1]);
             asc_deintlv(swapped0, swapped1, high, low);
@@ -131,9 +151,12 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
                     line + query_idx * SPLIT_KV, sum[vec_idx][query_idx], reversed_pairs, vec_idx);
         }
     }
+    if constexpr (kKeyStride)
+        asc_mem_bar(VST_VLD);
 }
 
-template <uint32_t kPageSize, uint32_t kNumQTokensPerTile, uint32_t kNumHeads, uint32_t SPLIT_KV>
+template <uint32_t kPageSize, uint32_t kNumQTokensPerTile, uint32_t kNumHeads, uint32_t SPLIT_KV,
+          uint32_t kKeyStride = 0>
 __aicore__ inline uint32_t mqa_logits_reduce_queries(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weight,
     __ubuf__ bfloat16_t* line,
@@ -146,13 +169,13 @@ __aicore__ inline uint32_t mqa_logits_reduce_queries(
         constexpr uint32_t kNumElems = decltype(num_elems)::value;
         if constexpr (kNumQTokensPerTile >= 2) {
             if (q_token_idx + 1 < kNumQTokensPerTile and q_token_idx + 1 < num_q_tokens_in_tile) {
-                vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 2>(
+                vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 2, kKeyStride>(
                     score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
                 num_reduced_queries = 2;
                 return;
             }
         }
-        vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 1>(
+        vf_mqa_logits_reduce<kPageSize, kNumElems, kNumHeads, SPLIT_KV, 1, kKeyStride>(
             score, weight, line, q_token_idx, q_token_idx, reversed_pairs);
     };
     constexpr uint32_t kNumElemsPerVecReg = asc_get_vf_len() / sizeof(bfloat16_t);
@@ -173,7 +196,8 @@ template <
     uint32_t kNumQStages, uint32_t kNumKVStages,
     uint32_t kPageSize,
     bool kUseAscendKVLayout,
-    typename MakeScheduler, bool kSelect = false, bool kCompact = false
+    typename MakeScheduler, bool kSelect = false, bool kCompact = false,
+    bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -196,7 +220,9 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t MAD_M_PADDED = aligned(MAD_M, FRAC_MN);
 
     // Bound the Q block by L0A capacity.
-    constexpr uint32_t kNumQHTilesPerBlock = MAD_M_PADDED <= 64 ? 8 : 512 / MAD_M_PADDED;
+    static_assert(!kOnline || (kCompact && kRing && kNumHeads == 32 && SPLIT_KV <= 512));
+    constexpr uint32_t kNumQHTilesPerBlock = kQHTilesOverride ? kQHTilesOverride
+                                                              : (MAD_M_PADDED <= 64 ? 8 : 512 / MAD_M_PADDED);
     constexpr uint32_t kNumQTokensPerBlock = kNumQHTilesPerBlock * MAD_M / kNumHeads;
 
     // One score tile covers MAD_M query/head rows.
@@ -240,11 +266,14 @@ __aicore__ inline void mqa_logits_core_impl(
     // Reserve one score and two logits buffers per stage.
     constexpr uint32_t kScoreStageBytes = (MAD_M_PADDED + 2 * kNumQTokensPerTile) * SPLIT_KV * sizeof(bfloat16_t);
     constexpr uint32_t kScoreCapacity = (kUBBudgetBytes - kSharedUBBytes) / kScoreStageBytes;
+    // Compact selection consumes each descriptor immediately. Two independent physical
+    // score slots let FIX publish the next tile while V is reading the previous slot.
     constexpr uint32_t kNumScoreStages = kSelect ? 1u : (kScoreCapacity < 3 ? kScoreCapacity : 3);
+    constexpr uint32_t kAccumSlots = kRing ? 2u : kNumScoreStages;
     static_assert(kSelect || kNumScoreStages >= 2);
     static_assert(!kSelect || (!kIsPaged && (kCompact || kNumQTokensPerTile == 1)));
     constexpr ub_ptr<bfloat16_t> ub_accum(MAD_M_PADDED, SPLIT_KV, 0);
-    constexpr ub_ptr<bfloat16_t> ub_weights(kNumQTokensPerBlock, kWeightStride, ub_accum.offset(kNumScoreStages));
+    constexpr ub_ptr<bfloat16_t> ub_weights(kNumQTokensPerBlock, kWeightStride, ub_accum.offset(kAccumSlots));
     constexpr ub_ptr<bfloat16_t> ub_logits(kNumQTokensPerTile, SPLIT_KV, ub_weights.offset(kNumWeightStages));
     constexpr ub_ptr<bfloat16_t> ub_logits_head(1, asc_get_vf_len() / sizeof(bfloat16_t), ub_logits.offset(2 * kNumScoreStages));
     constexpr ub_ptr<int16_t> ub_sf_kv(kSFUBRows, kSFPairs, ub_logits_head.offset(1));
@@ -258,12 +287,14 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kSelectionOffset = aligned(ub_sf_kv.offset(kNumSFUBStages), 256u);
     static_assert(ub_sf_kv.offset(kNumSFUBStages) <= kUBBudgetBytes, "Dynamic UB overflow");
     // Even and odd query tiles belong to separate vector subcores.
-    constexpr uint32_t kRowCapacity = 8192;
+    constexpr uint32_t kRowCapacity = kRing ? 32768u : 8192u;
     constexpr uint32_t kLocalRows = kNumQTokensPerBlock / 2;
     constexpr uint32_t kPositionsOffset = kSelectionOffset + kLocalRows * kRowCapacity * sizeof(uint16_t);
     constexpr uint32_t kPackedOffset = kPositionsOffset + mqa_topk::kCapacity * sizeof(uint16_t);
     static_assert(!kSelect || kCompact || kSelectionOffset + MQATopKState::kBytes <= kUBBudgetBytes, "TopK UB overflow");
-    static_assert(!kCompact || kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes, "TopK rows exceed UB");
+    constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(mqa_online::Row);
+    static_assert(!kOnline || kOnlineScratchOffset + sizeof(mqa_online::Scratch) <= kUBBudgetBytes, "Online TopK exceeds UB");
+    static_assert(!kCompact || kOnline || kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes, "TopK rows exceed UB");
     static_assert(!kIsPaged or kSFIntraFlagBase + kNumKVStages <= 16, "Scale flag overflow");
 
     auto scheduler = make_scheduler(block_idx);
@@ -288,6 +319,7 @@ __aicore__ inline void mqa_logits_core_impl(
         uint32_t q_stage_idx = 0, l0a_stage_idx = 0;
         uint32_t kv_stage_idx = 0;
         uint32_t cd_stage_idx = 0, num_active_tiles = 0;
+        uint32_t published[2] = {};
         while (scheduler.next_q_block(q_block_idx, kv_token_base, num_kv_splits)) {
             const uint32_t q_base = scheduler.get_q_base(q_block_idx);
             const uint32_t num_q_tokens_in_block = scheduler.get_num_q_tokens_in_block(q_block_idx);
@@ -434,16 +466,20 @@ __aicore__ inline void mqa_logits_core_impl(
                     const uint32_t num_m_rows = min(MAD_M, num_qh_rows_in_block - qh_base);
                     const auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(num_m_rows, issued_n);
                     const uint32_t accum_owner = kSelect ? (qh_tile_idx & 1u) : ((num_active_tiles + kNumScoreStages - 1u) / kNumScoreStages) & 1u;
-                    const uint32_t accum_stage_idx = num_active_tiles ? (num_active_tiles - 1u) % kNumScoreStages : 0;
+                    const uint32_t accum_stage_idx = kRing ? (published[accum_owner] & 1u)
+                        : (num_active_tiles ? (num_active_tiles - 1u) % kNumScoreStages : 0);
+                    const uint32_t score_flag = kRing ? 2u * accum_stage_idx : 0u;
                     mad(l0c_tile, l0a[(l0a_tile_base + qh_tile_idx) % kNumQHTilesPerBlock],
                         l0b_tile, num_m_rows, issued_n, kHeadDim, asc_unit_flag_mode::ENABLE_UPDATE, true);
-                    if (!accum_stage_idx)
-                        wait_intra_block(PIPE_FIX, accum_owner, 0);
+                    if (kRing || !accum_stage_idx)
+                        wait_intra_block(PIPE_FIX, accum_owner, score_flag);
                     const auto accum_tile = ub_accum[accum_stage_idx].as_mad_aligned(num_m_rows, issued_n);
                     copy_l0c_to_ub(accum_tile, l0c_tile, num_m_rows, issued_n, asc_dual_dst_mode::DUAL_DST_DISABLE,
                                    accum_owner, infer_quant_mode<bfloat16_t, float>(), true, false,
                                    asc_unit_flag_mode::ENABLE_UPDATE);
-                    set_intra_block(PIPE_FIX, accum_owner, 0);
+                    set_intra_block(PIPE_FIX, accum_owner, score_flag);
+                    if constexpr (kRing)
+                        ++published[accum_owner];
                     ++ num_active_tiles;
                     cd_stage_idx = (cd_stage_idx + 1) % kNumCDStages;
                 }
@@ -463,8 +499,11 @@ __aicore__ inline void mqa_logits_core_impl(
             asc_sync_wait(PIPE_M, PIPE_MTE1, event_t(i));
         for (uint32_t i = 0; i < kNumQStages + kNumKVStages; ++ i)
             asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(i));
-        for (uint32_t owner = 0; owner < 2; ++ owner)
+        for (uint32_t owner = 0; owner < 2; ++ owner) {
             wait_intra_block(PIPE_FIX, owner, 0);
+            if constexpr (kRing)
+                wait_intra_block(PIPE_FIX, owner, 2);
+        }
         for (uint32_t owner = 0; owner < 2; ++ owner)
             set_intra_block(PIPE_FIX, owner, 1);
         for (uint32_t owner = 0; owner < 2; ++ owner)
@@ -597,16 +636,21 @@ __aicore__ inline void mqa_logits_core_impl(
         };
 
         // Cache weights per score stage.
-        constexpr uint32_t kNumWeightTiles = kNumScoreStages;
+        constexpr uint32_t kNumWeightTiles = kRing ? kNumQHTilesPerBlock : kNumScoreStages;
         static_assert(kNumWeightTiles <= kNumWeightStages * kNumQHTilesPerBlock);
         uint32_t weight_queries[kNumWeightTiles];
         for (uint32_t i = 0; i < kNumWeightTiles; ++ i)
             weight_queries[i] = 0xffffffffu;
 
-        set_intra_block(PIPE_MTE3, sub_id, 0);
+        if constexpr (kRing) {
+            set_intra_block(PIPE_V, sub_id, 0);
+            set_intra_block(PIPE_V, sub_id, 2);
+        } else {
+            set_intra_block(PIPE_MTE3, sub_id, 0);
+        }
         asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
 
-        uint32_t num_active_tiles = 0, num_score_tiles = 0;
+        uint32_t num_active_tiles = 0, num_score_tiles = 0, consumed = 0;
         struct TileInfo {
             uint32_t q_idx, num_q_tokens_in_tile, weight_idx, kv_idx, actual_kv, issued_n;
         };
@@ -621,7 +665,7 @@ __aicore__ inline void mqa_logits_core_impl(
             asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID1);
             for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx) {
                 auto& desc = tile_desc[stage_idx];
-                const uint32_t weight_idx = stage_idx;
+                const uint32_t weight_idx = kRing ? ((desc.q_idx / kNumQTokensPerTile) % kNumQHTilesPerBlock) : stage_idx;
                 if (weight_queries[weight_idx] != desc.q_idx) {
                     auto weight = ub_weights.ptr() + weight_idx * kNumQTokensPerTile * kWeightStride;
                     asc_copy_gm2ub_align(weight, weights.index(desc.q_idx, 0).ptr(), desc.num_q_tokens_in_tile,
@@ -633,25 +677,66 @@ __aicore__ inline void mqa_logits_core_impl(
             }
 
             // Wait for weights and all scores.
-            for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx)
-                wait_intra_block(PIPE_MTE2, sub_id, 0);
+            if constexpr (!kRing) {
+                for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx)
+                    wait_intra_block(PIPE_MTE2, sub_id, 0);
+            }
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
             asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            if constexpr (kRing)
+                wait_intra_block(PIPE_V, sub_id, 2u * (consumed & 1u));
+            else
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
 
             for (uint32_t stage_idx = 0; stage_idx < num_score_tiles; ++ stage_idx) {
                 const auto desc = tile_desc[stage_idx];
+                const uint32_t slot = kRing ? (consumed & 1u) : stage_idx;
                 uint32_t reversed_pairs = 0;
                 if constexpr (kIsPaged)
                     reversed_pairs = score_reversed_pairs[stage_idx];
 
                 auto weight = ub_weights.ptr() + desc.weight_idx * kNumQTokensPerTile * kWeightStride;
                 auto lines = ub_logits[logits_batch_idx * kNumScoreStages + stage_idx].ptr();
+                if constexpr (kCompact && !kOnline) {
+                    // A complete KV split can be emitted directly into all its compact rows
+                    // when the relative column is the same and is aligned for vector stores.
+                    const auto start = scheduler.get_kv_token_begin(desc.q_idx);
+                    const uint32_t column = desc.kv_idx - start;
+                    bool direct = desc.actual_kv == SPLIT_KV && start <= desc.kv_idx
+                                  && (column % kLogitsAlignElems) == 0 && column <= kRowCapacity - SPLIT_KV;
+                    for (uint32_t r = 0; direct && r < desc.num_q_tokens_in_tile; ++r) {
+                        const auto end = scheduler.get_kv_token_end(desc.q_idx + r);
+                        direct = (r == 0 || scheduler.get_kv_token_begin(desc.q_idx + r) == start)
+                                 && end >= desc.kv_idx && end - desc.kv_idx >= SPLIT_KV;
+                    }
+                    if (direct) {
+                        const uint32_t local_tile = (desc.q_idx % kNumQTokensPerBlock) / (2 * kNumQTokensPerTile);
+                        auto* rows = reinterpret_cast<__ubuf__ bfloat16_t*>(kSelectionOffset)
+                                     + local_tile * kNumQTokensPerTile * kRowCapacity + column;
+                        for (uint32_t r = 0; r < desc.num_q_tokens_in_tile;)
+                            r += mqa_logits_reduce_queries<0, kNumQTokensPerTile, kNumHeads, SPLIT_KV, kRowCapacity>(
+                                ub_accum[slot].ptr(), weight, rows + r * kRowCapacity,
+                                r, desc.num_q_tokens_in_tile, desc.issued_n, 0);
+                        continue;
+                    }
+                }
                 for (uint32_t q_token_idx = 0; q_token_idx < desc.num_q_tokens_in_tile;)
                     q_token_idx += mqa_logits_reduce_queries<kPageSize, kNumQTokensPerTile, kNumHeads, SPLIT_KV>(
-                        ub_accum[stage_idx].ptr(), weight, lines + q_token_idx * SPLIT_KV,
+                        ub_accum[slot].ptr(), weight, lines + q_token_idx * SPLIT_KV,
                         q_token_idx, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
-                if constexpr (kCompact) {
+                if constexpr (kOnline) {
+                    auto* rows = reinterpret_cast<__ubuf__ mqa_online::Row*>(kSelectionOffset);
+                    auto* tmp = reinterpret_cast<__ubuf__ mqa_online::Scratch*>(kOnlineScratchOffset);
+                    const uint32_t local_tile = (desc.q_idx % kNumQTokensPerBlock) / (2 * kNumQTokensPerTile);
+                    for (uint32_t r = 0; r < desc.num_q_tokens_in_tile; ++r) {
+                        const uint32_t start = scheduler.get_kv_token_begin(desc.q_idx + r);
+                        const uint32_t begin = max(desc.kv_idx, start);
+                        const uint32_t end = min(desc.kv_idx + desc.actual_kv, scheduler.get_kv_token_end(desc.q_idx + r));
+                        if (end > begin)
+                            mqa_online::consume(rows + local_tile * kNumQTokensPerTile + r, tmp, lines + r * SPLIT_KV,
+                                                begin - desc.kv_idx, end - begin, begin - start);
+                    }
+                } else if constexpr (kCompact) {
                     auto* rows = reinterpret_cast<__ubuf__ uint16_t*>(kSelectionOffset);
                     uint32_t local_tile = (desc.q_idx % kNumQTokensPerBlock) / (2 * kNumQTokensPerTile);
                     for (uint32_t r = 0; r < desc.num_q_tokens_in_tile; ++r) {
@@ -673,11 +758,17 @@ __aicore__ inline void mqa_logits_core_impl(
 
             // Release weights, store prior logits, and return score credits.
             asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID1);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
-            store_pending_logits();
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            set_intra_block(PIPE_MTE3, sub_id, 0);
+            if constexpr (kRing) {
+                // No GM logits drain on this route. The last reader of the score slot is V.
+                set_intra_block(PIPE_V, sub_id, 2u * (consumed & 1u));
+                ++consumed;
+            } else {
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
+                store_pending_logits();
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                set_intra_block(PIPE_MTE3, sub_id, 0);
+            }
 
             if constexpr (kSelect) {
                 num_score_tiles = 0;
@@ -726,7 +817,14 @@ __aicore__ inline void mqa_logits_core_impl(
             const uint32_t q_base = drain ? 0 : scheduler.get_q_base(q_block_idx);
             const uint32_t num_q_tokens = drain ? 0 : scheduler.get_num_q_tokens_in_block(q_block_idx);
             const uint32_t num_tiles = ceil_div(num_q_tokens * kNumHeads, MAD_M);
-            if constexpr (kSelect && !kCompact)
+            if constexpr (kOnline) {
+                auto* rows = reinterpret_cast<__ubuf__ mqa_online::Row*>(kSelectionOffset);
+                for (uint32_t tile = sub_id; tile < num_tiles; tile += 2) {
+                    const uint32_t m = min(kNumQTokensPerTile, num_q_tokens - tile * kNumQTokensPerTile);
+                    for (uint32_t r = 0; r < m; ++r)
+                        mqa_online::reset(rows + (tile / 2) * kNumQTokensPerTile + r);
+                }
+            } else if constexpr (kSelect && !kCompact)
                 selection.init(kSelectionOffset, topk);
 
             for (uint32_t kv_split_idx = 0; kv_split_idx < (drain ? 1u : num_kv_splits); ++ kv_split_idx) {
@@ -778,7 +876,20 @@ __aicore__ inline void mqa_logits_core_impl(
                     kv_stage_idx = (kv_stage_idx + 1) % kNumKVStages;
                 }
             }
-            if constexpr (kCompact) {
+            if constexpr (kOnline) {
+                auto* rows = reinterpret_cast<__ubuf__ mqa_online::Row*>(kSelectionOffset);
+                auto* tmp = reinterpret_cast<__ubuf__ mqa_online::Scratch*>(kOnlineScratchOffset);
+                auto* indices = reinterpret_cast<__gm__ int32_t*>(logits.addr);
+                for (uint32_t tile = sub_id; tile < num_tiles; tile += 2) {
+                    const uint32_t tile_base = tile * kNumQTokensPerTile;
+                    const uint32_t m = min(kNumQTokensPerTile, num_q_tokens - tile_base);
+                    for (uint32_t r = 0; r < m; ++r) {
+                        const uint32_t q_idx = q_base + tile_base + r;
+                        mqa_online::finish(rows + (tile / 2) * kNumQTokensPerTile + r, tmp,
+                                           indices + static_cast<uint64_t>(q_idx) * logits.stride_outer);
+                    }
+                }
+            } else if constexpr (kCompact) {
                 auto* rows = reinterpret_cast<__ubuf__ uint16_t*>(kSelectionOffset);
                 auto* positions = reinterpret_cast<__ubuf__ uint16_t*>(kPositionsOffset);
                 auto* packed = reinterpret_cast<__ubuf__ int32_t*>(kPackedOffset);
@@ -846,15 +957,29 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
 ) {
     asc_init();
     // In selection mode each vector subcore owns a complete query across all KV splits.
-    constexpr uint32_t kNumQTokensPerBlock = kSelect && !kCompact ? 2u : 8 * kMadM / kNumHeads;
-    const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
-        return MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV, kNumCores>(
-            core_id, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, kNumHeads);
+    constexpr bool kLongRow = kSelect && kCompact && kNumHeads == 32 && kMadM == 32;
+    const auto run = [&](auto online) __aicore__ {
+        constexpr bool kOnline = decltype(online)::value;
+        constexpr uint32_t kEffectiveM = kOnline ? 64u : kMadM;
+        constexpr uint32_t kEffectiveN = kOnline ? 512u : SPLIT_KV;
+        constexpr uint32_t kNumQHTiles = kOnline ? 8u : (kLongRow ? 4u : 8u);
+        constexpr uint32_t kRowsPerBlock = kSelect && !kCompact ? 2u : kNumQHTiles * kEffectiveM / kNumHeads;
+        const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
+            return MQALogitsScheduler<kRowsPerBlock, kEffectiveN, kNumCores>(
+                core_id, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, kNumHeads);
+        };
+        mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, kEffectiveN, kEffectiveM, kNumCDStages,
+                             kNumQStages, kNumKVStages, 0u, false, decltype(make_scheduler),
+                             kSelect, kCompact, kLongRow, kOnline, kLongRow ? kNumQHTiles : 0u>(
+            q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
     };
-    mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
-                         kNumQStages, kNumKVStages,
-                         0u, false, decltype(make_scheduler), kSelect, kCompact>(
-        q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
+    if constexpr (kLongRow) {
+        if (topk == mqa_online::k) {
+            run(std::true_type{});
+            return;
+        }
+    }
+    run(std::false_type{});
 }
 
 template <

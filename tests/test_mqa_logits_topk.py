@@ -64,6 +64,7 @@ def run_correctness(smoke=False):
         (9, 1025, 12, 64, 1, True),
         (17, 8193, 64, 128, 512, False),
         (8, 131091, 8, 64, 4096, True),
+        (129, 32768, 32, 128, 512, False),  # Long-row online selection on the 32-core target.
         (1025, 1031, 32, 128, 17, False),  # Multi-row path, ragged ranges and final partial block.
     ]
     for rows, keys, heads, dim, k, fp4 in (cases[:1] if smoke else cases):
@@ -141,7 +142,8 @@ if __name__ == "__main__":
     torch.manual_seed(7)
     run_correctness(options.smoke)
     if options.bench:
-        cases = options.shape or [(1, 4096, 32, 128, 512),
+        cases = options.shape or [(4096, 32768, 32, 128, 512),
+                                  (1, 4096, 32, 128, 512),
                                   (128, 8192, 32, 128, 512),
                                   (4096, 8192, 32, 128, 512)]
         results = [benchmark(case, options.warmup, options.rounds, options.iterations) for case in cases]

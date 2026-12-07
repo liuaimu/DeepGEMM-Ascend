@@ -270,11 +270,12 @@ static torch::Tensor mqa_logits_forward(
         .num_heads = num_heads,
         .head_dim = head_dim,
     };
-    const bool compact = kSelect && num_heads >= 32 && max_seqlen_k <= 8192 &&
+    const bool long_row = num_heads == 32 && max_seqlen_k > 8192 && max_seqlen_k <= 32768;
+    const bool compact = kSelect && ((num_heads >= 32 && max_seqlen_k <= 8192) || long_row) &&
                          num_q_tokens >= 4u * runtime->get_num_sms();
     const MQALogitsConfig config = {
         .split_kv = 512u,
-        .mad_m = kSelect && !compact ? num_heads : 64u / num_heads * num_heads,
+        .mad_m = kSelect && (!compact || long_row) ? num_heads : 64u / num_heads * num_heads,
         .num_cd_stages = 2u,
         .num_q_stages = 2u,
         .num_kv_stages = 4u,
