@@ -31,7 +31,7 @@ static void launch_mqa_logits(
     void* q, void* kv,
     void* sf_q, void* sf_kv,
     void* weights, void* logits,
-    void* cu_seq_len_k_start, void* cu_seq_len_k_end
+    void* cu_seq_len_k_start, void* cu_seq_len_k_end, uint32_t topk
 ) {
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits.hpp>
@@ -43,7 +43,7 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {},
-        {}>);
+        {}, {}>);
 }}
 )",
         desc.is_fp4 ? "true" : "false",
@@ -54,12 +54,13 @@ static void __instantiate() {{
         config.num_cd_stages,
         config.num_q_stages,
         config.num_kv_stages,
-        config.launch_options.num_blocks.value());
+        config.launch_options.num_blocks.value(), topk ? "true" : "false");
+    const auto name = topk ? "mqa_logits_topk" : "mqa_logits";
     if (runtime->get_dry_run()) {
-        jit->compile_without_load("mqa_logits", code);
+        jit->compile_without_load(name, code);
         return;
     }
-    const auto kernel = jit->compile("mqa_logits", code);
+    const auto kernel = jit->compile(name, code);
 
     const uint32_t qk_stride = desc.is_fp4 ? desc.head_dim / 2u : desc.head_dim;
     jit->launch(kernel, config.launch_options,
@@ -69,7 +70,7 @@ static void __instantiate() {{
                 sf_q, sf_kv,
                 gm_ptr<uint8_t>{static_cast<uint64_t>(weights_stride), reinterpret_cast<uintptr_t>(weights)},
                 gm_ptr<uint8_t>{static_cast<uint64_t>(logits_stride), reinterpret_cast<uintptr_t>(logits)},
-                cu_seq_len_k_start, cu_seq_len_k_end);
+                cu_seq_len_k_start, cu_seq_len_k_end, topk);
 }
 
 struct PagedMQALogitsDesc {

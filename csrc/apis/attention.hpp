@@ -225,13 +225,14 @@ static torch::Tensor fp8_fp4_sparse_mqa_logits(
     return logits;
 }
 
-static torch::Tensor fp8_fp4_mqa_logits(
+template <bool kSelect>
+static torch::Tensor mqa_logits_forward(
     const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
     const std::pair<torch::Tensor, torch::Tensor>& kv,
     const torch::Tensor& weights,
     const torch::Tensor& cu_seq_len_k_start,
     const torch::Tensor& cu_seq_len_k_end,
-    uint32_t max_seqlen_k
+    uint32_t max_seqlen_k, uint32_t topk
 ) {
     const auto& q_data = q.first;
     const auto& sf_q = q.second;
@@ -255,6 +256,13 @@ static torch::Tensor fp8_fp4_mqa_logits(
     DJ_HOST_ASSERT(head_dim == 64 or head_dim == 128,
                    "Initial Ascend MQA logits kernel supports head_dim=64/128 only");
     DJ_HOST_ASSERT(max_seqlen_k > 0);
+    const c10::OptionalDeviceGuard device_guard(runtime->get_dry_run() ? std::nullopt : std::make_optional(q_data.device()));
+    if constexpr (kSelect) {
+        DJ_HOST_ASSERT(topk > 0 and topk <= 4096, "MQA TopK expects 1 <= topk <= 4096");
+        DJ_HOST_ASSERT(kv_data.device() == q_data.device() and weights.device() == q_data.device()
+                       and cu_seq_len_k_start.device() == q_data.device() and cu_seq_len_k_end.device() == q_data.device()
+                       and sf_q.has_value() and sf_q->device() == q_data.device() and sf_kv.device() == q_data.device());
+    }
     const MQALogitsDesc desc = {
         .is_fp4 = is_fp4,
         .num_q_tokens = num_q_tokens,
@@ -264,7 +272,7 @@ static torch::Tensor fp8_fp4_mqa_logits(
     };
     const MQALogitsConfig config = {
         .split_kv = 512u,
-        .mad_m = 64u / num_heads * num_heads,
+        .mad_m = kSelect ? num_heads : 64u / num_heads * num_heads,
         .num_cd_stages = 2u,
         .num_q_stages = 2u,
         .num_kv_stages = 4u,
@@ -296,14 +304,40 @@ static torch::Tensor fp8_fp4_mqa_logits(
     if (sf_kv_packed.stride(0) != 1 or sf_kv_packed.stride(1) != static_cast<int64_t>(num_kv_tokens))
         sf_kv_packed = sf_kv_packed.t().contiguous().t();
 
-    const uint32_t logits_stride = get_logits_stride(max_seqlen_k);
-    auto logits = torch::empty_strided({num_q_tokens, max_seqlen_k}, {logits_stride, 1}, q_data.options().dtype(torch::kBFloat16));
+    const uint32_t cols = kSelect ? topk : max_seqlen_k;
+    const uint32_t logits_stride = kSelect ? align(topk, 8u) : get_logits_stride(cols);
+    auto logits = torch::empty_strided({num_q_tokens, cols}, {logits_stride, 1},
+                                       q_data.options().dtype(kSelect ? torch::kInt : torch::kBFloat16));
+    if (num_q_tokens == 0)
+        return logits;
 
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                  q_data.data_ptr(), kv_data.data_ptr(), sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(),
                                  weights.data_ptr(), logits.data_ptr(), cu_seq_len_k_start.data_ptr(),
-                                 cu_seq_len_k_end.data_ptr());
+                                 cu_seq_len_k_end.data_ptr(), topk);
     return logits;
+}
+
+static torch::Tensor fp8_fp4_mqa_logits(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv,
+    const torch::Tensor& weights,
+    const torch::Tensor& cu_seq_len_k_start,
+    const torch::Tensor& cu_seq_len_k_end,
+    uint32_t max_seqlen_k
+) {
+    return mqa_logits_forward<false>(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k, 0);
+}
+
+static torch::Tensor fp8_fp4_mqa_logits_topk(
+    const std::pair<torch::Tensor, std::optional<torch::Tensor>>& q,
+    const std::pair<torch::Tensor, torch::Tensor>& kv,
+    const torch::Tensor& weights,
+    const torch::Tensor& cu_seq_len_k_start,
+    const torch::Tensor& cu_seq_len_k_end,
+    uint32_t max_seqlen_k, uint32_t topk
+) {
+    return mqa_logits_forward<true>(q, kv, weights, cu_seq_len_k_start, cu_seq_len_k_end, max_seqlen_k, topk);
 }
 
 static torch::Tensor get_paged_mqa_logits_metadata(
@@ -440,6 +474,10 @@ and active core count used to prepare it.
           py::arg("q"), py::arg("kv"), py::arg("weights"),
           py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
           py::arg("max_seqlen_k"));
+    m.def("fp8_fp4_mqa_logits_topk", fp8_fp4_mqa_logits_topk,
+          py::arg("q"), py::arg("kv"), py::arg("weights"),
+          py::arg("cu_seq_len_k_start"), py::arg("cu_seq_len_k_end"),
+          py::arg("max_seqlen_k"), py::arg("topk"));
     m.def("get_paged_mqa_logits_metadata", get_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("num_heads"), py::arg("indices"));
     m.def("fp8_fp4_paged_mqa_logits", fp8_fp4_paged_mqa_logits,
