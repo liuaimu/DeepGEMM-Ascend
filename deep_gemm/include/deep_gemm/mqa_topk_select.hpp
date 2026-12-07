@@ -103,8 +103,8 @@ __simd_callee__ inline void histogram(__ubuf__ uint16_t* keys, uint32_t count,
     }
 }
 
-__simd_vf__ inline void reduce_bank(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst,
-                                    __ubuf__ uint16_t* positions, uint32_t count, uint32_t k) {
+__simd_callee__ inline void select_positions(__ubuf__ uint16_t* src, __ubuf__ uint16_t* positions,
+                                             uint32_t count, uint32_t k) {
     const auto all = asc_create_mask_b16(PAT_ALL);
     vector_uint16_t lo, hi, rank, upper, lower, preceding, equal_quota, pivot, one, zero;
     vector_uint8_t prefix, unused;
@@ -149,7 +149,12 @@ __simd_vf__ inline void reduce_bank(__ubuf__ uint16_t* src, __ubuf__ uint16_t* d
     asc_squeeze_and_storeunalign_finalize(out, state);
     asc_mem_bar(VST_VLD);
 
-    remaining = k;
+}
+ 
+__simd_vf__ inline void reduce_bank(__ubuf__ uint16_t* src, __ubuf__ uint16_t* dst,
+                                    __ubuf__ uint16_t* positions, uint32_t count, uint32_t k) {
+    select_positions(src, positions, count, k);
+    uint32_t remaining = k;
     #pragma unroll 1
     for (uint32_t off = 0; off < k; off += kLanes) {
         auto active = asc_update_mask_b16(remaining);
@@ -186,6 +191,103 @@ __simd_vf__ inline void pack_result(__ubuf__ uint16_t* bank, __ubuf__ int32_t* o
         asc_storealign(out + off + kLanes/2, reinterpret_cast<vector_int32_t&>(second), wide);
     }
     asc_mem_bar(VST_VLD);
+}
+
+template <bool Aligned>
+__simd_vf__ inline void stage_row_vf(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* src, uint32_t count) {
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t flip, zero;
+    asc_duplicate_scalar(flip, uint16_t(0x7fff), all);
+    asc_duplicate_scalar(zero, uint16_t(0), all);
+    vector_load_unalign load_state;
+    vector_store_unalign store_state;
+    if constexpr (!Aligned)
+        asc_loadunalign_pre(load_state, src);
+    uint32_t remaining = count;
+    #pragma unroll 1
+    for (uint32_t off = 0; off < count; off += kLanes) {
+        vector_uint16_t bits, transform, key;
+        vector_bool negative;
+        if constexpr (Aligned)
+            asc_loadalign(bits, src + off);
+        else
+            asc_loadunalign_postupdate(bits, load_state, src, kLanes);
+        asc_lt_scalar(negative, reinterpret_cast<vector_int16_t&>(bits), int16_t(0), all);
+        asc_select(transform, zero, flip, negative);
+        asc_xor(key, bits, transform, all);
+        if constexpr (Aligned) {
+            asc_storealign(dst + off, key, asc_update_mask_b16(remaining));
+        } else {
+            const uint32_t n = count - off < kLanes ? count - off : kLanes;
+            asc_storeunalign_postupdate(dst, store_state, key, n);
+        }
+    }
+    if constexpr (!Aligned)
+        asc_storeunalign_post(dst, store_state, 0);
+    asc_mem_bar(VST_VLD);
+}
+
+__aicore__ inline void stage_row(__ubuf__ uint16_t* row_keys, __ubuf__ bfloat16_t* line,
+                                 uint32_t offset, uint32_t count, uint32_t relative_base) {
+    if (count == 0)
+        return;
+    auto* src = reinterpret_cast<__ubuf__ uint16_t*>(line) + offset;
+    auto* dst = row_keys + relative_base;
+    // Both line and row_keys are 32-byte aligned. An unaligned lower sequence
+    // bound may leave either end of the compacted row off that alignment.
+    if (((offset | relative_base) & 15u) == 0)
+        stage_row_vf<true>(dst, src, count);
+    else
+        stage_row_vf<false>(dst, src, count);
+}
+
+template <bool Select>
+__simd_vf__ inline void pack_row(__ubuf__ uint16_t* keys, __ubuf__ uint16_t* positions,
+                                 __ubuf__ int32_t* dst, uint32_t count, uint32_t k) {
+    if constexpr (Select)
+        select_positions(keys, positions, count, k);
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t zero;
+    asc_duplicate_scalar(zero, uint16_t(0), all);
+    uint32_t valid = count;
+    uint32_t remaining = k;
+    #pragma unroll 1
+    for (uint32_t off = 0; off < k; off += kLanes) {
+        vector_uint16_t pos, high, first, second;
+        if constexpr (Select) {
+            asc_loadalign(pos, positions + off);
+            high = zero;
+        } else {
+            asc_arange(reinterpret_cast<vector_int16_t&>(pos), int16_t(off));
+            const auto live = asc_update_mask_b16(valid);
+            vector_uint16_t low_pad, high_pad;
+            asc_duplicate_scalar(low_pad, uint16_t(0xffff), all);
+            asc_duplicate_scalar(high_pad, uint16_t(0x7fff), all);
+            asc_select(pos, pos, low_pad, live);
+            asc_select(high, zero, high_pad, live);
+        }
+        asc_intlv(first, second, pos, high);
+        asc_storealign(dst + off, reinterpret_cast<vector_int32_t&>(first),
+                       asc_update_mask_b32(remaining));
+        if (off + kLanes/2 < k)
+            asc_storealign(dst + off + kLanes/2, reinterpret_cast<vector_int32_t&>(second),
+                           asc_update_mask_b32(remaining));
+    }
+}
+
+__aicore__ inline void finish_row(__ubuf__ uint16_t* row_keys, __ubuf__ uint16_t* positions,
+                                  __ubuf__ int32_t* packed, __gm__ int32_t* dst,
+                                  uint32_t count, uint32_t k) {
+    if (count > k)
+        pack_row<true>(row_keys, positions, packed, count, k);
+    else
+        pack_row<false>(row_keys, positions, packed, count, k);
+    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
+    const uint32_t bytes = k * sizeof(int32_t);
+    asc_copy_ub2gm_align(dst, packed, 1, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
+    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID7);
+    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID7);
 }
 } // namespace mqa_topk
 

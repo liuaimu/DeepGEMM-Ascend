@@ -31,7 +31,7 @@ static void launch_mqa_logits(
     void* q, void* kv,
     void* sf_q, void* sf_kv,
     void* weights, void* logits,
-    void* cu_seq_len_k_start, void* cu_seq_len_k_end, uint32_t topk
+    void* cu_seq_len_k_start, void* cu_seq_len_k_end, uint32_t topk, bool compact
 ) {
     const auto code = std::format(R"(
 #include <deep_gemm/mqa_logits.hpp>
@@ -43,7 +43,7 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {},
-        {}, {}>);
+        {}, {}, {}>);
 }}
 )",
         desc.is_fp4 ? "true" : "false",
@@ -54,7 +54,7 @@ static void __instantiate() {{
         config.num_cd_stages,
         config.num_q_stages,
         config.num_kv_stages,
-        config.launch_options.num_blocks.value(), topk ? "true" : "false");
+        config.launch_options.num_blocks.value(), topk ? "true" : "false", compact ? "true" : "false");
     const auto name = topk ? "mqa_logits_topk" : "mqa_logits";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);

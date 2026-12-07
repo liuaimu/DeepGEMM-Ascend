@@ -270,9 +270,11 @@ static torch::Tensor mqa_logits_forward(
         .num_heads = num_heads,
         .head_dim = head_dim,
     };
+    const bool compact = kSelect && num_heads >= 32 && max_seqlen_k <= 8192 &&
+                         num_q_tokens >= 4u * runtime->get_num_sms();
     const MQALogitsConfig config = {
         .split_kv = 512u,
-        .mad_m = kSelect ? num_heads : 64u / num_heads * num_heads,
+        .mad_m = kSelect && !compact ? num_heads : 64u / num_heads * num_heads,
         .num_cd_stages = 2u,
         .num_q_stages = 2u,
         .num_kv_stages = 4u,
@@ -314,7 +316,7 @@ static torch::Tensor mqa_logits_forward(
     deep_gemm::launch_mqa_logits(desc, config, static_cast<uint32_t>(weights.stride(0)), logits_stride,
                                  q_data.data_ptr(), kv_data.data_ptr(), sf_q_packed.data_ptr(), sf_kv_packed.data_ptr(),
                                  weights.data_ptr(), logits.data_ptr(), cu_seq_len_k_start.data_ptr(),
-                                 cu_seq_len_k_end.data_ptr(), topk);
+                                 cu_seq_len_k_end.data_ptr(), topk, compact);
     return logits;
 }
 

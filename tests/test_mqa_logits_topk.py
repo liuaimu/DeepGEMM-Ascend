@@ -64,6 +64,7 @@ def run_correctness(smoke=False):
         (9, 1025, 12, 64, 1, True),
         (17, 8193, 64, 128, 512, False),
         (8, 131091, 8, 64, 4096, True),
+        (1025, 1031, 32, 128, 17, False),  # Multi-row path, ragged ranges and final partial block.
     ]
     for rows, keys, heads, dim, k, fp4 in (cases[:1] if smoke else cases):
         args, lengths = make_case(rows, keys, heads, dim, k, fp4, ragged=True)
