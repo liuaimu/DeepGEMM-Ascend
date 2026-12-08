@@ -22,7 +22,24 @@ struct alignas(32) Scratch {
     int32_t packed[k];
 };
 
+// Keep short rows in the original two-byte index layout. Longer rows carry
+// the upper 16 bits through every compaction alongside the lower half.
+struct alignas(32) WideRow : Row {
+    uint16_t upper_indices[kCapacity];
+};
+
+struct alignas(32) WideScratch : Scratch {
+    uint16_t upper_indices[k];
+};
+
+template <bool Wide>
+using RowFor = std::conditional_t<Wide, WideRow, Row>;
+
+template <bool Wide>
+using ScratchFor = std::conditional_t<Wide, WideScratch, Scratch>;
+
 static_assert(sizeof(Row) == 6176);
+static_assert(sizeof(WideRow) == sizeof(Row) + kCapacity * sizeof(uint16_t));
 
 __simd_callee__ inline void make_key(vector_uint16_t& key, vector_uint16_t bits,
                                     vector_uint16_t flip, vector_uint16_t zero) {
@@ -34,7 +51,8 @@ __simd_callee__ inline void make_key(vector_uint16_t& key, vector_uint16_t bits,
     asc_xor(key, bits, transform, all);
 }
 
-__simd_vf__ inline void reset(__ubuf__ Row* row) {
+template <bool Wide>
+__simd_vf__ inline void reset(__ubuf__ RowFor<Wide>* row) {
     vector_uint16_t threshold;
     asc_duplicate_scalar(threshold, uint16_t(0xffff), asc_create_mask_b16(PAT_ALL));
     asc_storealign_1st(row->threshold, threshold);
@@ -44,7 +62,8 @@ __simd_vf__ inline void reset(__ubuf__ Row* row) {
 
 // select_positions returns exactly k positions, including the quota of scores
 // equal to the boundary. Their worst key is the safe cutoff for later tiles.
-__simd_callee__ inline void compact(__ubuf__ Row* row, __ubuf__ Scratch* tmp, uint32_t count) {
+template <bool Wide>
+__simd_callee__ inline void compact(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp, uint32_t count) {
     const auto all = asc_create_mask_b16(PAT_ALL);
     mqa_topk::select_positions(row->keys, tmp->positions, count, k);
     vector_uint16_t worst;
@@ -57,6 +76,11 @@ __simd_callee__ inline void compact(__ubuf__ Row* row, __ubuf__ Scratch* tmp, ui
         asc_gather(indices, row->indices, pos, all);
         asc_storealign(tmp->keys + off, keys, all);
         asc_storealign(tmp->indices + off, indices, all);
+        if constexpr (Wide) {
+            vector_uint16_t upper;
+            asc_gather(upper, row->upper_indices, pos, all);
+            asc_storealign(tmp->upper_indices + off, upper, all);
+        }
         asc_max(worst, worst, keys, all);
     }
     asc_reduce_max(worst, worst, all);
@@ -69,20 +93,26 @@ __simd_callee__ inline void compact(__ubuf__ Row* row, __ubuf__ Scratch* tmp, ui
         asc_loadalign(indices, tmp->indices + off);
         asc_storealign(row->keys + off, keys, all);
         asc_storealign(row->indices + off, indices, all);
+        if constexpr (Wide) {
+            vector_uint16_t upper;
+            asc_loadalign(upper, tmp->upper_indices + off);
+            asc_storealign(row->upper_indices + off, upper, all);
+        }
     }
     asc_mem_bar(VST_VLD);
 }
 
 // line is a 32-byte-aligned score tile. Only [offset, offset+count) is valid.
 // The caller sends each tile once and count never exceeds 512.
-__simd_vf__ inline void consume(__ubuf__ Row* row, __ubuf__ Scratch* tmp,
+template <bool Wide>
+__simd_vf__ inline void consume(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp,
                                __ubuf__ bfloat16_t* line, uint32_t offset,
                                uint32_t count, uint32_t relative_base) {
     if (!count)
         return;
     uint32_t kept = row->count;
     if (kept + count > kCapacity) {
-        compact(row, tmp, kept);
+        compact<Wide>(row, tmp, kept);
         kept = k;
     }
 
@@ -120,6 +150,14 @@ __simd_vf__ inline void consume(__ubuf__ Row* row, __ubuf__ Scratch* tmp,
         vector_store_unalign key_state, index_state;
         auto* key_out = row->keys + kept;
         auto* index_out = row->indices + kept;
+        vector_store_unalign upper_state;
+        __ubuf__ uint16_t* upper_out = nullptr;
+        vector_uint16_t base_high, next_high;
+        if constexpr (Wide) {
+            upper_out = row->upper_indices + kept;
+            asc_duplicate_scalar(base_high, uint16_t(relative_base >> 16), all);
+            asc_add_scalar(next_high, base_high, uint16_t(1), all);
+        }
         remaining = found;
         #pragma unroll 1
         for (uint32_t off = 0; off < found; off += kLanes) {
@@ -132,18 +170,30 @@ __simd_vf__ inline void consume(__ubuf__ Row* row, __ubuf__ Scratch* tmp,
             const uint32_t n = found - off < kLanes ? found - off : kLanes;
             asc_storeunalign_postupdate(key_out, key_state, key, n);
             asc_storeunalign_postupdate(index_out, index_state, index, n);
+            if constexpr (Wide) {
+                // index = low16(relative_base + (pos - offset)). The increment
+                // is at most 511, so at most one carry can occur in this tile.
+                vector_bool carry;
+                vector_uint16_t upper;
+                asc_lt_scalar(carry, index, uint16_t(relative_base), active);
+                asc_select(upper, next_high, base_high, carry);
+                asc_storeunalign_postupdate(upper_out, upper_state, upper, n);
+            }
         }
         asc_storeunalign_post(key_out, key_state, 0);
         asc_storeunalign_post(index_out, index_state, 0);
+        if constexpr (Wide)
+            asc_storeunalign_post(upper_out, upper_state, 0);
         asc_mem_bar(VST_VLD);
     }
     row->count = kept + found;
 }
 
-__simd_vf__ inline void pack(__ubuf__ Row* row, __ubuf__ Scratch* tmp) {
+template <bool Wide>
+__simd_vf__ inline void pack(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp) {
     uint32_t valid = row->count;
     if (valid > k) {
-        compact(row, tmp, valid);
+        compact<Wide>(row, tmp, valid);
         valid = k;
     }
     const auto all = asc_create_mask_b16(PAT_ALL);
@@ -158,15 +208,21 @@ __simd_vf__ inline void pack(__ubuf__ Row* row, __ubuf__ Scratch* tmp) {
         vector_uint16_t low, high, first, second;
         asc_loadalign(low, row->indices + off);
         asc_select(low, low, low_fill, active);
-        asc_select(high, zero, high_fill, active);
+        if constexpr (Wide) {
+            asc_loadalign(high, row->upper_indices + off);
+            asc_select(high, high, high_fill, active);
+        } else {
+            asc_select(high, zero, high_fill, active);
+        }
         asc_intlv(first, second, low, high);
         asc_storealign(tmp->packed + off, reinterpret_cast<vector_int32_t&>(first), wide);
         asc_storealign(tmp->packed + off + kLanes / 2, reinterpret_cast<vector_int32_t&>(second), wide);
     }
 }
 
-__aicore__ inline void finish(__ubuf__ Row* row, __ubuf__ Scratch* tmp, __gm__ int32_t* dst) {
-    pack(row, tmp);
+template <bool Wide>
+__aicore__ inline void finish(__ubuf__ RowFor<Wide>* row, __ubuf__ ScratchFor<Wide>* tmp, __gm__ int32_t* dst) {
+    pack<Wide>(row, tmp);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID7);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID7);
     constexpr uint32_t bytes = k * sizeof(int32_t);

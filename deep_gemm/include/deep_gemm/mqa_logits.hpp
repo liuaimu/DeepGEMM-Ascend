@@ -197,7 +197,7 @@ template <
     uint32_t kPageSize,
     bool kUseAscendKVLayout,
     typename MakeScheduler, bool kSelect = false, bool kCompact = false,
-    bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0
+    bool kRing = false, bool kOnline = false, uint32_t kQHTilesOverride = 0, bool kWideIndices = false
 >
 __aicore__ inline void mqa_logits_core_impl(
     gm_ptr<uint8_t, Major::K> q,
@@ -292,8 +292,10 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kPositionsOffset = kSelectionOffset + kLocalRows * kRowCapacity * sizeof(uint16_t);
     constexpr uint32_t kPackedOffset = kPositionsOffset + mqa_topk::kCapacity * sizeof(uint16_t);
     static_assert(!kSelect || kCompact || kSelectionOffset + MQATopKState::kBytes <= kUBBudgetBytes, "TopK UB overflow");
-    constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(mqa_online::Row);
-    static_assert(!kOnline || kOnlineScratchOffset + sizeof(mqa_online::Scratch) <= kUBBudgetBytes, "Online TopK exceeds UB");
+    using OnlineRow = mqa_online::RowFor<kWideIndices>;
+    using OnlineScratch = mqa_online::ScratchFor<kWideIndices>;
+    constexpr uint32_t kOnlineScratchOffset = kSelectionOffset + kLocalRows * sizeof(OnlineRow);
+    static_assert(!kOnline || kOnlineScratchOffset + sizeof(OnlineScratch) <= kUBBudgetBytes, "Online TopK exceeds UB");
     static_assert(!kCompact || kOnline || kPackedOffset + mqa_topk::kMaxK * sizeof(int32_t) <= kUBBudgetBytes, "TopK rows exceed UB");
     static_assert(!kIsPaged or kSFIntraFlagBase + kNumKVStages <= 16, "Scale flag overflow");
 
@@ -729,15 +731,15 @@ __aicore__ inline void mqa_logits_core_impl(
                         ub_accum[slot].ptr(), weight, lines + q_token_idx * SPLIT_KV,
                         q_token_idx, desc.num_q_tokens_in_tile, desc.issued_n, reversed_pairs);
                 if constexpr (kOnline) {
-                    auto* rows = reinterpret_cast<__ubuf__ mqa_online::Row*>(kSelectionOffset);
-                    auto* tmp = reinterpret_cast<__ubuf__ mqa_online::Scratch*>(kOnlineScratchOffset);
+                    auto* rows = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset);
+                    auto* tmp = reinterpret_cast<__ubuf__ OnlineScratch*>(kOnlineScratchOffset);
                     const uint32_t local_tile = (desc.q_idx % kNumQTokensPerBlock) / (2 * kNumQTokensPerTile);
                     for (uint32_t r = 0; r < desc.num_q_tokens_in_tile; ++r) {
                         const uint32_t start = scheduler.get_kv_token_begin(desc.q_idx + r);
                         const uint32_t begin = max(desc.kv_idx, start);
                         const uint32_t end = min(desc.kv_idx + desc.actual_kv, scheduler.get_kv_token_end(desc.q_idx + r));
                         if (end > begin)
-                            mqa_online::consume(rows + local_tile * kNumQTokensPerTile + r, tmp, lines + r * SPLIT_KV,
+                            mqa_online::consume<kWideIndices>(rows + local_tile * kNumQTokensPerTile + r, tmp, lines + r * SPLIT_KV,
                                                 begin - desc.kv_idx, end - begin, begin - start);
                     }
                 } else if constexpr (kCompact) {
@@ -822,11 +824,11 @@ __aicore__ inline void mqa_logits_core_impl(
             const uint32_t num_q_tokens = drain ? 0 : scheduler.get_num_q_tokens_in_block(q_block_idx);
             const uint32_t num_tiles = ceil_div(num_q_tokens * kNumHeads, MAD_M);
             if constexpr (kOnline) {
-                auto* rows = reinterpret_cast<__ubuf__ mqa_online::Row*>(kSelectionOffset);
+                auto* rows = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset);
                 for (uint32_t tile = sub_id; tile < num_tiles; tile += 2) {
                     const uint32_t m = min(kNumQTokensPerTile, num_q_tokens - tile * kNumQTokensPerTile);
                     for (uint32_t r = 0; r < m; ++r)
-                        mqa_online::reset(rows + (tile / 2) * kNumQTokensPerTile + r);
+                        mqa_online::reset<kWideIndices>(rows + (tile / 2) * kNumQTokensPerTile + r);
                 }
             } else if constexpr (kSelect && !kCompact)
                 selection.init(kSelectionOffset, topk);
@@ -888,15 +890,15 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
             }
             if constexpr (kOnline) {
-                auto* rows = reinterpret_cast<__ubuf__ mqa_online::Row*>(kSelectionOffset);
-                auto* tmp = reinterpret_cast<__ubuf__ mqa_online::Scratch*>(kOnlineScratchOffset);
+                auto* rows = reinterpret_cast<__ubuf__ OnlineRow*>(kSelectionOffset);
+                auto* tmp = reinterpret_cast<__ubuf__ OnlineScratch*>(kOnlineScratchOffset);
                 auto* indices = reinterpret_cast<__gm__ int32_t*>(logits.addr);
                 for (uint32_t tile = sub_id; tile < num_tiles; tile += 2) {
                     const uint32_t tile_base = tile * kNumQTokensPerTile;
                     const uint32_t m = min(kNumQTokensPerTile, num_q_tokens - tile_base);
                     for (uint32_t r = 0; r < m; ++r) {
                         const uint32_t q_idx = q_base + tile_base + r;
-                        mqa_online::finish(rows + (tile / 2) * kNumQTokensPerTile + r, tmp,
+                        mqa_online::finish<kWideIndices>(rows + (tile / 2) * kNumQTokensPerTile + r, tmp,
                                            indices + static_cast<uint64_t>(q_idx) * logits.stride_outer);
                     }
                 }
@@ -969,8 +971,9 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
     asc_init();
     // In selection mode each vector subcore owns a complete query across all KV splits.
     constexpr bool kLongRow = kSelect && kCompact && kNumHeads == 32 && kMadM == 32;
-    const auto run = [&](auto online) __aicore__ {
+    const auto run = [&](auto online, auto wide) __aicore__ {
         constexpr bool kOnline = decltype(online)::value;
+        constexpr bool kWideIndices = decltype(wide)::value;
         constexpr uint32_t kEffectiveM = kOnline ? 64u : kMadM;
         constexpr uint32_t kEffectiveN = kOnline ? 512u : SPLIT_KV;
         constexpr uint32_t kNumQHTiles = kOnline ? 8u : (kLongRow ? 4u : 8u);
@@ -981,16 +984,19 @@ __global__ __mix__(1, 2) void mqa_logits_impl(
         };
         mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, kEffectiveN, kEffectiveM, kNumCDStages,
                              kNumQStages, kNumKVStages, 0u, false, decltype(make_scheduler),
-                             kSelect, kCompact, kLongRow, kOnline, kLongRow ? kNumQHTiles : 0u>(
+                             kSelect, kCompact, kLongRow, kOnline, kLongRow ? kNumQHTiles : 0u, kWideIndices>(
             q, kv, sf_q, sf_kv, weights, logits, make_scheduler, topk);
     };
     if constexpr (kLongRow) {
         if (topk == mqa_online::k) {
-            run(std::true_type{});
+            if (num_kv_tokens <= 65536u)
+                run(std::true_type{}, std::false_type{});
+            else
+                run(std::true_type{}, std::true_type{});
             return;
         }
     }
-    run(std::false_type{});
+    run(std::false_type{}, std::false_type{});
 }
 
 template <
