@@ -99,15 +99,18 @@ static void __instantiate() {
                     layout.num_q_tokens, topk, output_stride, metadata + layout.row_info_offset, output);
         return;
     }
+    const uint32_t width = layout.num_max_sparse_blocks * layout.sparse_block_kv;
+    const bool short_first = is_first && select && !all_fit && layout.is_fp4 && num_heads == 32 &&
+                             layout.sparse_block_kv == 8 && width <= 2048 && topk <= 1024;
     const auto code = std::format(R"(
 #include <deep_gemm/paged_sparse_mqa_logits.hpp>
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::paged_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::paged_sparse_mqa_logits_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )",
         is_first ? "true" : "false", layout.is_fp4 ? "true" : "false", num_heads, layout.sparse_block_kv,
         is_first ? page_stride : kCompactPageTokens * ((layout.is_fp4 ? 64 : 128) + kSparseSFBytes),
-        is_first ? layout.page_kv : kCompactPageTokens, select ? "true" : "false", all_fit ? "true" : "false");
+        is_first ? layout.page_kv : kCompactPageTokens, select ? "true" : "false", all_fit ? "true" : "false", short_first ? 2048u : kMaxOutputTokens);
     const auto name = select ? "paged_sparse_mqa_logits_topk" : "paged_sparse_mqa_logits";
     if (runtime->get_dry_run()) {
         jit->compile_without_load(name, code);

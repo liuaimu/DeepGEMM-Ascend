@@ -227,13 +227,14 @@ __simd_vf__ inline void vf_sparse_mqa_logits_reduce_select(
         nullptr, 0, 0, 0, 0, output_begin0, output_begin1);
 }
 
-template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries>
+template <uint32_t kSparseBlockKV, uint32_t kNumElems, uint32_t kNumHeads, uint32_t kNumQueries,
+          uint32_t kRowTokens = layout::paged_sparse_mqa_logits::kMaxOutputTokens>
 __simd_vf__ inline void vf_sparse_mqa_logits_reduce_scatter(
     __ubuf__ bfloat16_t* score, __ubuf__ bfloat16_t* weights, __ubuf__ bfloat16_t* logits,
     __ubuf__ uint16_t* mapping, uint32_t map_begin0, uint32_t map_begin1,
     uint32_t num_selected_blocks0, uint32_t num_selected_blocks1, uint32_t output_begin0, uint32_t output_begin1
 ) {
-    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, layout::paged_sparse_mqa_logits::kMaxOutputTokens, kNumQueries, true, false, false>(
+    sparse_mqa_logits_reduce<kSparseBlockKV, kNumElems, kNumHeads, kRowTokens, kNumQueries, true, false, false>(
         score, weights, logits, 0, 0, 0, 0, nullptr, nullptr, nullptr,
         mapping, map_begin0, map_begin1, num_selected_blocks0, num_selected_blocks1, output_begin0, output_begin1);
 }
