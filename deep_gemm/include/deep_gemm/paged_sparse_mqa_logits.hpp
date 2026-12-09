@@ -530,6 +530,8 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 if (release_kv)
                     publish_kv(kv_split_idx + kNumKVStages);
                 if (release_kv && (kv_split->control & SplitKV::kQBlockEnd)) {
+                    if constexpr (!kSelect || !kPositionsInMapping)
+                        asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
                     const uint32_t query_begin = kv_split->query_begin, num_q_block_queries = SplitKV::num_q_block_queries(kv_split->control);
                     const uint32_t num_owned_queries = get_num_owned_queries(num_q_block_queries, aiv_idx);
                     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID2);
@@ -566,7 +568,8 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                         }
                     }
                     asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID2);
-                    asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
+                    if constexpr (kSelect && kPositionsInMapping)
+                        asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(2 + q_block_stage));
                     q_block_stage ^= 1u;
                 }
             }

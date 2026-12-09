@@ -53,10 +53,12 @@ def make_case(rows, kv, opts, capacity, edge=False):
     weights = weights.npu()
     indices, counts = make_sparse_kv_block_indices(contexts, req, block, capacity, kv, overlap=0.8)
     if edge:
-        # Include the last partially populated logical block in each nonempty row.
+        # Exercise both including and omitting the truncated final logical block.
         host = indices.cpu()
         for i, (count, length) in enumerate(zip(counts, contexts)):
-            if count:
+            if i == rows - 2 and count <= length // block:
+                host[i, :count] = torch.arange(count, dtype=host.dtype)
+            elif count:
                 host[i, count - 1] = (length - 1) // block
         indices = host.npu()
     host_indices = indices.cpu().tolist()
@@ -214,9 +216,9 @@ def main():
     torch.set_num_threads(6)
     torch.npu.set_device(opts.device)
     if not opts.skip_edges:
-        for fp8, page, block, capacity, k in [(False, 128, 8, 32, 17), (True, 64, 16, 16, 513),
-                                               (False, 128, 8, 2048, 512)]:
-            edges = argparse.Namespace(**{**vars(opts), 'fp8': fp8, 'page': page, 'block': block, 'heads': 12})
+        for fp8, page, block, capacity, k, heads in [(False, 128, 8, 32, 17, 12), (True, 64, 16, 16, 513, 12),
+                                                     (False, 128, 8, 2048, 512, 12), (True, 64, 16, 1024, 4096, 32)]:
+            edges = argparse.Namespace(**{**vars(opts), 'fp8': fp8, 'page': page, 'block': block, 'heads': heads})
             run_case(11, 16513, capacity, k, edges, edge=True)
     records = []
     for kv in opts.kv:
