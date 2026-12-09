@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <torch/torch.h>
 #include <deep_gemm/experimental/v41f_qkv_lora.hpp>
 #include "../jit/jit.hpp"
@@ -72,6 +73,12 @@ static void __instantiate() {{
     const auto qkv = torch::empty({m, kQKVDim}, q.options());
     const auto qa = torch::empty({m, kQLoraDim}, x.first.options());
     const auto qa_sf = torch::empty({m, kQLoraDim / MX_SF_DIVISOR}, x.second.options());
+    // Consecutive small batches on a stream can reuse both projection weights in L2.
+    // Only the load hint is reused. Both projections read their inputs on every launch.
+    using WeightAccess = std::array<const void*, 3>;
+    static thread_local WeightAccess previous{};
+    const WeightAccess current{get_current_npu_stream(), qkv_weight.first.data_ptr(), q_b_weight.first.data_ptr()};
+    const bool reuse_weights = m <= 128 and current == previous;
     launch_replicated(kernel, {.num_blocks = kNumAICores}, QKVLoRAArgs{
         .x = x.first.data_ptr(), .x_sf = x.second.data_ptr(),
         .wa = qkv_weight.first.data_ptr(), .wa_sf = qkv_weight.second.data_ptr(),
@@ -83,7 +90,8 @@ static void __instantiate() {{
         .cos_sin = cos_sin.data_ptr(), .positions = positions.data_ptr(),
         .slots = slots.data_ptr(), .cache = cache.data_ptr(),
         .num_slots = uint32_t(num_slots), .cache_block_size = uint32_t(cache.size(1)),
-        .cache_page_stride_bytes = uint32_t(cache.stride(0))});
+        .cache_page_stride_bytes = uint32_t(cache.stride(0)), .reuse_weights = reuse_weights});
+    previous = current;
 }
 
 } // namespace deep_gemm::experimental
