@@ -73,6 +73,7 @@ from ._C import (
     # Mega mHC
     mega_mhc, mega_mhc_gate,
     # Attention kernels
+    indexer_prologue_qw,
     fp8_fp4_mqa_logits,
     fp8_fp4_mqa_logits_topk,
     get_paged_mqa_logits_metadata,
