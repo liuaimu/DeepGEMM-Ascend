@@ -576,13 +576,16 @@ __aicore__ __forceinline__ void qkv_projection(
     const gm_ptr<bfloat16_t, Major::K> gm_d(kQKVDim, reinterpret_cast<uintptr_t>(qkv));
     constexpr uint32_t BLOCK_M = kTileM <= 128 ? kTileM : aligned(kTileM / 2, 16u);
     constexpr uint32_t BLOCK_N = kTileM <= 128 ? 64 : 112;
-    // Short decode tiles can double the K span of a MAD while retaining two L0 banks.
-    constexpr uint32_t BLOCK_K = kSingleMBlock and kTileM == 16 ? 512 : 256;
+    // Stage a wider span of weights in L1 while keeping two independent L0 tiles.
+    constexpr bool kDecode = kSingleMBlock and kTileM == 16;
+    constexpr bool kWideK = kSingleMBlock and (kTileM == 96 or kTileM == 128);
+    constexpr uint32_t MAD_K = kDecode ? 512 : 256;
+    constexpr uint32_t BLOCK_K = kDecode ? 2560 : (kWideK ? 1280 : MAD_K);
     constexpr uint32_t SHAPE_N = kQKVDim, SHAPE_K = kHidden, kNumKBlocks = SHAPE_K / BLOCK_K;
     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = 2, kShapeSFK = SHAPE_K / MX_SF_DIVISOR;
-    constexpr uint32_t kNumL1Stages = 1024 / BLOCK_K, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
+    constexpr uint32_t kNumL1Stages = (kDecode or kWideK) ? 2 : 1024 / BLOCK_K, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
     constexpr uint32_t kChunkSFK = kNumL1Stages * kSFPairsPerKBlock;
-    static_assert(kNumKBlocks % kNumL1Stages == 0);
+    static_assert(SHAPE_K % BLOCK_K == 0 and BLOCK_K % MAD_K == 0 and kNumKBlocks % kNumL1Stages == 0);
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
@@ -594,8 +597,8 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1Stages));
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kChunkSFK, l1b.offset(kNumL1Stages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kChunkSFK, l1_sfa.offset(kNumL1SFStages));
-    constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, BLOCK_K);
-    constexpr l0b_ptr<float8_e4m3_t> l0b(BLOCK_N, BLOCK_K);
+    constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, MAD_K);
+    constexpr l0b_ptr<float8_e4m3_t> l0b(BLOCK_N, MAD_K);
     constexpr l0c_ptr<float> l0c(BLOCK_M, BLOCK_N);
     static_assert(l1_sfb.offset(kNumL1SFStages) <= L1SizeBytes, "L1 overflow");
     static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b.offset(kNumL0Stages) <= L0BSizeBytes and l0c.offset(1) <= L0CSizeBytes);
@@ -629,9 +632,8 @@ __aicore__ __forceinline__ void qkv_projection(
             const auto sfb = gm_sfb.index(n_idx, 0);
             const uint32_t actual_m = scheduler.get_actual_m(m_block_idx);
             auto l0c_tile = l0c[0].as_mad_aligned(actual_m, BLOCK_N);
-            for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx, l0_stage_idx = (l0_stage_idx + 1) % kNumL0Stages) {
+            for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
                 const uint32_t k_idx = k_block_idx * BLOCK_K, l1_stage_idx = k_block_idx % kNumL1Stages;
-                const auto sf_pair_idx = uint16_t(l1_stage_idx * kSFPairsPerKBlock);
 
                 // Load data and 4-block scale chunks from GM to L1
                 wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
@@ -648,23 +650,27 @@ __aicore__ __forceinline__ void qkv_projection(
                 wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
                 wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
-                auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, BLOCK_K);
-                auto l0b_tile = l0b[l0_stage_idx].as_mad_aligned(BLOCK_N, BLOCK_K);
+                for (uint32_t inner_k = 0; inner_k < BLOCK_K; inner_k += MAD_K, l0_stage_idx = (l0_stage_idx + 1) % kNumL0Stages) {
+                    const auto sf_pair_idx = uint16_t(l1_stage_idx * kSFPairsPerKBlock + inner_k / MX_SF_DIVISOR);
+                    auto l0a_tile = l0a[l0_stage_idx].as_mad_aligned(actual_m, MAD_K);
+                    auto l0b_tile = l0b[l0_stage_idx].as_mad_aligned(BLOCK_N, MAD_K);
 
-                wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
-                copy_l1_to_l0a(l0a_tile, l1a[l1_stage_idx], 0, 0);
-                copy_l1_to_l0b(l0b_tile, l1b[l1_stage_idx], 0, 0);
-                if (l1_stage_idx == 0)
-                    wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
-                copy_l1_to_l0a_mx(l0a_tile, l1_sfa[sf_stage_idx], 0, sf_pair_idx, BLOCK_K);
-                copy_l1_to_l0b_mx(l0b_tile, l1_sfb[sf_stage_idx], 0, sf_pair_idx, BLOCK_K);
-                notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
+                    wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+                    copy_l1_to_l0a(l0a_tile, l1a[l1_stage_idx], 0, inner_k);
+                    copy_l1_to_l0b(l0b_tile, l1b[l1_stage_idx], 0, inner_k);
+                    if (l1_stage_idx == 0 and inner_k == 0)
+                        wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
+                    copy_l1_to_l0a_mx(l0a_tile, l1_sfa[sf_stage_idx], 0, sf_pair_idx, MAD_K);
+                    copy_l1_to_l0b_mx(l0b_tile, l1_sfb[sf_stage_idx], 0, sf_pair_idx, MAD_K);
+                    notify<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
 
-                wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
-                mad(l0c_tile, l0a_tile, l0b_tile, actual_m, BLOCK_N, BLOCK_K,
-                    k_block_idx == kNumKBlocks - 1 ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
-                    k_block_idx == 0);
-                notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+                    wait<PIPE_MTE1, PIPE_M>(kL0Full, l0_stage_idx);
+                    const bool last_mad = k_block_idx + 1 == kNumKBlocks and inner_k + MAD_K == BLOCK_K;
+                    mad(l0c_tile, l0a_tile, l0b_tile, actual_m, BLOCK_N, MAD_K,
+                        last_mad ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
+                        k_block_idx == 0 and inner_k == 0);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0_stage_idx);
+                }
 
                 // Store the final accumulated tile directly from L0C to GM
                 if (k_block_idx == kNumKBlocks - 1)
