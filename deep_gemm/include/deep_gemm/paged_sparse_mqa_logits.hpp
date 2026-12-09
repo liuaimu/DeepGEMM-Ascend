@@ -42,10 +42,11 @@ __simt_vf__ __launch_bounds__(kRows) inline void paged_sparse_mqa_gather_sf(
 
 // Prefetch token-major DATA/SF into the RAW buffers.
 template <uint32_t kSplitKV, uint64_t kPageStride, uint32_t kPageKV, bool kIsFP4, uint32_t kSparseBlockKV,
-          bool kSimtSF = kIsFP4 && kSparseBlockKV == 8 && kPageStride % sizeof(uint64_t) == 0>
+          bool kSimtSF = kIsFP4 && kSparseBlockKV == 8 && kPageStride % sizeof(uint64_t) == 0,
+          bool kFastPairs = false>
 __aicore__ inline void paged_sparse_mqa_prefetch_kv(
     __gm__ uint8_t* raw_kv, __gm__ uint32_t* physical_kv_token_starts, uint32_t page, uint32_t num_rows,
-    __ubuf__ uint8_t* scratch, uint32_t chunk_begin, uint32_t chunk_end
+    __ubuf__ uint8_t* scratch, uint32_t chunk_begin, uint32_t chunk_end, uint32_t valid_blocks = 0
 ) {
     constexpr uint32_t kDataBytes = kHeadDim / (kIsFP4 ? 2 : 1);
     if constexpr (kSimtSF) {
@@ -69,29 +70,61 @@ __aicore__ inline void paged_sparse_mqa_prefetch_kv(
         auto raw = scratch + chunk_idx * kStageBytes;
         const uint32_t rows = min(kRows, num_rows - chunk_idx * kRows);
         asc_sync_wait(PIPE_V, PIPE_MTE2, event);
-        for (uint32_t block_idx = 0; block_idx < rows / kSparseBlockKV; block_idx += 2) {
-            const uint32_t offset = page * (kCompactPageTokens / kSparseBlockKV) + chunk_idx * (kRows / kSparseBlockKV) + block_idx;
-            const uint32_t first = physical_kv_token_starts[offset], second = physical_kv_token_starts[offset + 1];
-            if (first == 0xffffffffu)
-                continue;  // Prepare sorts invalid blocks last.
-            const auto copy_region = [&](uint32_t token_bytes, __gm__ uint8_t* src, __ubuf__ uint8_t* dst) __aicore__ {
-                const uint32_t block_bytes = kSparseBlockKV * token_bytes;
-                dst += block_idx * block_bytes;
-                const uint64_t stride = byte_offset(second, token_bytes) - byte_offset(first, token_bytes);
-                if (second != 0xffffffffu && second != first && stride <= (1ull << 40) - 1) {
-                    copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
-                                  2, block_bytes, stride, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                    return;
-                }
-                copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
-                              1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                if (second != 0xffffffffu)
-                    copy_gm_to_ub(dst + block_bytes, src + byte_offset(second, token_bytes),
-                                  1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        if constexpr (kFastPairs && kSimtSF && kPageStride == kPageKV * kTokenBytes) {
+            const uint32_t base = chunk_idx * (kRows / kSparseBlockKV);
+            const uint32_t active = valid_blocks > base ? min(valid_blocks - base, kRows / kSparseBlockKV) : 0;
+            auto* packed = reinterpret_cast<__gm__ uint64_t*>(
+                physical_kv_token_starts + page * (kCompactPageTokens / kSparseBlockKV) + base);
+            constexpr uint32_t kBlockBytes = kSparseBlockKV * kDataBytes;
+            const auto data_offset = [](uint32_t token) __aicore__ {
+                return static_cast<uint64_t>(token) * kDataBytes +
+                       static_cast<uint64_t>(token & ~(kPageKV - 1u)) * kSparseSFBytes;
             };
-            copy_region(kDataBytes, raw_kv, raw);
-            if constexpr (!kSimtSF)
-                copy_region(kSparseSFBytes, raw_kv + kPageKV * kDataBytes, raw + kRows * kDataBytes);
+            // Prepare sorts each physical pair. Only the final block can be unpaired.
+            for (uint32_t b = 0; b + 1 < active; b += 2) {
+                const uint64_t pair = packed[b / 2];
+                const uint32_t first = static_cast<uint32_t>(pair), second = static_cast<uint32_t>(pair >> 32);
+                auto* src = raw_kv + data_offset(first);
+                auto* dst = raw + b * kBlockBytes;
+                if (first != second) {
+                    const uint64_t delta = static_cast<uint64_t>(second - first) * kDataBytes +
+                        static_cast<uint64_t>((second & ~(kPageKV - 1u)) - (first & ~(kPageKV - 1u))) * kSparseSFBytes;
+                    copy_gm_to_ub(dst, src, 2, kBlockBytes, delta, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                } else {
+                    copy_gm_to_ub(dst, src, 1, kBlockBytes, kBlockBytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    copy_gm_to_ub(dst + kBlockBytes, src, 1, kBlockBytes, kBlockBytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                }
+            }
+            if (active & 1u) {
+                const uint32_t first = static_cast<uint32_t>(packed[active / 2]);
+                copy_gm_to_ub(raw + (active - 1) * kBlockBytes, raw_kv + data_offset(first),
+                              1, kBlockBytes, kBlockBytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            }
+        } else {
+            for (uint32_t block_idx = 0; block_idx < rows / kSparseBlockKV; block_idx += 2) {
+                const uint32_t offset = page * (kCompactPageTokens / kSparseBlockKV) + chunk_idx * (kRows / kSparseBlockKV) + block_idx;
+                const uint32_t first = physical_kv_token_starts[offset], second = physical_kv_token_starts[offset + 1];
+                if (first == 0xffffffffu)
+                    continue;  // Prepare sorts invalid blocks last.
+                const auto copy_region = [&](uint32_t token_bytes, __gm__ uint8_t* src, __ubuf__ uint8_t* dst) __aicore__ {
+                    const uint32_t block_bytes = kSparseBlockKV * token_bytes;
+                    dst += block_idx * block_bytes;
+                    const uint64_t stride = byte_offset(second, token_bytes) - byte_offset(first, token_bytes);
+                    if (second != 0xffffffffu && second != first && stride <= (1ull << 40) - 1) {
+                        copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
+                                      2, block_bytes, stride, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        return;
+                    }
+                    copy_gm_to_ub(dst, src + byte_offset(first, token_bytes),
+                                  1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    if (second != 0xffffffffu)
+                        copy_gm_to_ub(dst + block_bytes, src + byte_offset(second, token_bytes),
+                                      1, block_bytes, block_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                };
+                copy_region(kDataBytes, raw_kv, raw);
+                if constexpr (!kSimtSF)
+                    copy_region(kSparseSFBytes, raw_kv + kPageKV * kDataBytes, raw + kRows * kDataBytes);
+            }
         }
         asc_sync_notify(PIPE_MTE2, PIPE_V, event);
     }
@@ -234,8 +267,10 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 for (uint64_t i = aiv_idx; i < num_kv_splits; i += 2) {
                     const auto record = get_kv_split(i);
                     const uint32_t n = aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens);
-                    paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV>(
-                        raw_kv, physical_kv_token_starts, record->compact_page_idx, n, ub_first_scratch.ptr(), 0, 2);
+                    paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV,
+                                                 kIsFP4 && kSparseBlockKV == 8 && kPageStride % 8 == 0, kSelect>(
+                        raw_kv, physical_kv_token_starts, record->compact_page_idx, n, ub_first_scratch.ptr(), 0, 2,
+                        SplitKV::num_blocks(record->control));
                     paged_sparse_mqa_publish_kv<kSplitKV, kIsFP4, false>(
                         compact, record->compact_page_idx, n, ub_first_scratch.ptr(), nullptr, nullptr);
                 }
@@ -423,9 +458,11 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 if (kv_split_idx >= num_kv_splits || aiv_idx != ((stage ^ 1u) & 1u))
                     return;
                 const auto record = get_kv_split(kv_split_idx);
-                paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV>(
+                paged_sparse_mqa_prefetch_kv<kSplitKV, kPageStride, kPageKV, kIsFP4, kSparseBlockKV,
+                                                 kIsFP4 && kSparseBlockKV == 8 && kPageStride % 8 == 0, kSelect>(
                     raw_kv, physical_kv_token_starts,
-                    record->compact_page_idx, aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens), ub_first_scratch.ptr(), chunk_begin, chunk_end);
+                    record->compact_page_idx, aligned(SplitKV::num_blocks(record->control) * kSparseBlockKV, kCompactPageTokens), ub_first_scratch.ptr(), chunk_begin, chunk_end,
+                    SplitKV::num_blocks(record->control));
             }
         };
         const auto publish_kv = [&](uint64_t kv_split_idx) __aicore__ {
