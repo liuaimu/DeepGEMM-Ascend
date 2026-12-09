@@ -68,6 +68,20 @@ deep_gemm.index_prolog_k(
 )
 ```
 
+On Ascend, with this DeepGEMM build and DeepInfer installed in the same environment, run
+
+```bash
+python tests/bench_index_prolog_k.py --tokens 1 16 96 1536 4096 --output index-k-timing.json
+```
+
+The benchmark verifies the full cache backing against the original DeepInfer path before timing.
+It reports device microseconds for projection, RMSNorm, RoPE, FP4 quantization, cache store,
+the entire five-stage chain, the original two-stage DeepInfer path and the fused kernel.
+Each timing is the median of 11 rounds of 16 calls captured in an NPU graph.
+All paths reuse the same input and cache addresses. The separate store uses precomputed scatter
+addresses. The benchmark exits with status 1 if any selected shape falls below 2× versus the
+measured five-stage chain. The JSON also reports speedup versus the original model path.
+
 Dense BF16, FP8, FP4 and mixed FP8×FP4 GEMMs accept `c` with shape `[M, N]` or `[1, N]`
 and the same dtype as `d`. Full C uses atomic add. A contiguous `[1, N]` bias is loaded
 and added in the AIV epilogue before the output cast.
