@@ -96,6 +96,56 @@ __aicore__ __attribute__((noinline)) void sparse_mqa_logits_gather_kv_aiv(
     }
 }
 
+__simd_vf__ inline void vf_sparse_mqa_all_indices(__ubuf__ int32_t* dst, uint32_t count, uint32_t k) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t padding;
+    asc_duplicate_scalar(padding, int32_t(0x7fffffff), all);
+    constexpr uint32_t lanes = asc_get_vf_len() / sizeof(int32_t);
+    for (uint32_t off = 0; off < k; off += lanes) {
+        vector_int32_t ids, out;
+        asc_arange(ids, int32_t(off));
+        asc_select(out, ids, padding, asc_update_mask_b32(count));
+        asc_storealign(dst + off, out, all);
+    }
+}
+
+// All valid indices fit. Recover the final nonempty compressed range for each row.
+template <uint32_t kSparseBlockKV>
+__global__ __vector__ void sparse_mqa_all_indices(
+    __gm__ uint32_t* metadata, uint32_t num_q_tokens, uint32_t topk, uint32_t stride, __gm__ int32_t* indices
+) {
+    asc_init();
+    constexpr uint32_t blocks_per_split = kSplitKV / kSparseBlockKV;
+    auto* header = reinterpret_cast<__gm__ MetadataHeader*>(metadata);
+    auto* base = reinterpret_cast<__gm__ uint8_t*>(metadata);
+    auto* q_blocks = reinterpret_cast<__gm__ QBlockHeader*>(base + kMetadataAlignmentBytes);
+    auto* splits = reinterpret_cast<__gm__ QBlockSplitKVOutputInfo*>(base + header->kv_split_outputs_offset);
+    const uint32_t splits_per_row = ceil_div(header->num_max_sparse_blocks, blocks_per_split);
+    auto* out = reinterpret_cast<__ubuf__ int32_t*>(0);
+    const uint32_t bytes = topk * sizeof(int32_t);
+    for (uint32_t q = get_block_idx(); q < num_q_tokens; q += get_block_num()) {
+        const uint32_t member = q % kBlockQ, group = q - member;
+        auto* group_splits = splits + static_cast<uint64_t>(group) * splits_per_row;
+        uint32_t count = 0;
+        for (uint32_t s = ceil_div(q_blocks[group].num_merged_kv_blocks, blocks_per_split); s; --s) {
+            const uint32_t range = group_splits[s - 1].output_ranges[member];
+            if (range >> 16) {
+                count = (range & 0xffffu) + (range >> 16);
+                break;
+            }
+        }
+        vf_sparse_mqa_all_indices(out, count, topk);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_copy_ub2gm_align(indices + static_cast<uint64_t>(q) * stride, out, 1, bytes,
+                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, bytes, bytes);
+        if (q + get_block_num() < num_q_tokens) {
+            asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
+    }
+}
+
 template <bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint32_t kTopKRowCapacity = 0>
 __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     gm_ptr<uint8_t, Major::K> q, gm_ptr<uint8_t, Major::K> kv, __gm__ int16_t* kv_sf,
@@ -117,6 +167,8 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr bool kSelect = kTopKRowCapacity != 0;
     constexpr bool kSpillRows = kTopKRowCapacity == 65536;
     constexpr uint32_t kLocalRowCapacity = kSpillRows ? 0 : kTopKRowCapacity;
+    // The 8K row specialization is dispatched only for TopK-512.
+    constexpr uint32_t kPositionCapacity = kLocalRowCapacity == 8192 ? 512 : mqa_topk::kMaxK;
     constexpr uint32_t kUBBytes = kSelect ? 248 * 1024 : kSparseUBBytes;
     static_assert(kNumHeads >= 4 && kNumHeads <= kNumMaxHeads && kNumHeads % 4 == 0);
     constexpr uint32_t kHeadPitch = aligned(kNumHeads, FRAC_MN);
@@ -126,32 +178,6 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     const uint32_t compressed_width = num_max_sparse_blocks * kSparseBlockKV;
     const uint32_t workspace_stride = aligned(compressed_width, kNumVecElems);
     auto* indices = reinterpret_cast<__gm__ int32_t*>(logits.addr);
-    if constexpr (kSelect) {
-        // If all candidates fit, neither the matmul nor the scores affect the chosen indices.
-        if (min(compressed_width, num_kv_tokens) <= topk) {
-            if ASCEND_IS_AIV {
-                const uint32_t q_offset = get_subblockid() * kNumQueriesPerMMA;
-                auto* packed = reinterpret_cast<__ubuf__ int32_t*>(0);
-                while (scheduler.next(task)) {
-                    auto* splits = kv_split_outputs + static_cast<uint64_t>(task.query_begin) *
-                                   ceil_div(num_max_sparse_blocks, kBlocksPerSplitKV);
-                    for (uint32_t i = q_offset; i < min(task.num_q_block_queries, q_offset + kNumQueriesPerMMA); ++ i) {
-                        uint32_t count = 0;
-                        for (uint32_t s = task.kv_split_end; s; -- s) {
-                            const uint32_t range = splits[s - 1].output_ranges[i];
-                            if (range >> 16) {
-                                count = (range & 0xffffu) + (range >> 16);
-                                break;
-                            }
-                        }
-                        mqa_topk::finish_row(nullptr, nullptr, packed, indices +
-                            static_cast<uint64_t>(task.query_begin + i) * logits.stride_outer, count, topk);
-                    }
-                }
-            }
-            return;
-        }
-    }
     constexpr uint32_t kMMAHeads = kNumQueriesPerMMA * kHeadPitch;
     constexpr uint32_t kGatherRows = kSplitKV / 2;
     constexpr uint32_t kSFPairs = kHeadDim / MX_SF_DIVISOR;
@@ -165,7 +191,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     constexpr ub_ptr<bfloat16_t> ub_score(kMMAHeads, kSplitKV, 0);
     constexpr uint32_t kGatherStageBytes = kGatherRows * (kDataBytes + kSparseSFBytes) + (kGatherRows + 1) * kDataBytes;
     constexpr uint32_t kSelectionBytes = kLocalRowCapacity ?
-        kNumQueriesPerMMA * kLocalRowCapacity * sizeof(uint16_t) + mqa_topk::kMaxK * (sizeof(uint16_t) + sizeof(int32_t)) : 0;
+        kNumQueriesPerMMA * kLocalRowCapacity * sizeof(uint16_t) + kPositionCapacity * (sizeof(uint16_t) + sizeof(int32_t)) : 0;
     constexpr uint32_t kFixedUBBytes = kSelectionBytes + (kNumWeightStages * kHeadPitch +
                                         kNumLogitsStages * kNumQueriesPerMMA * kSplitKV) * sizeof(bfloat16_t) + asc_get_vf_len();
     // Reserve two scores, prefer double-buffered gather, then use spare UB for a third score.
@@ -193,7 +219,7 @@ __global__ __mix__(1, 2) void sparse_mqa_logits_impl(
     static_assert(!kLocalRowCapacity || kSelectionOffset + kSelectionBytes <= kUBBytes);
     auto* row_keys = reinterpret_cast<__ubuf__ uint16_t*>(kSelectionOffset);
     auto* positions = row_keys + kNumQueriesPerMMA * kLocalRowCapacity;
-    auto* packed = reinterpret_cast<__ubuf__ int32_t*>(positions + mqa_topk::kMaxK);
+    auto* packed = reinterpret_cast<__ubuf__ int32_t*>(positions + kPositionCapacity);
     static_assert(l1_sf_kv.offset(kNumKVStages) <= L1SizeBytes);
     static_assert(l0a.offset(kNumMMAsPerQBlock) <= L0ASizeBytes);
     static_assert(l0b.offset(1) <= L0BSizeBytes);

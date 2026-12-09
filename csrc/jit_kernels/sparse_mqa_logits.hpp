@@ -68,6 +68,26 @@ static void __instantiate() {{
                 num_q_tokens, num_kv_tokens, layout.header, metadata);
 }
 
+static void launch_sparse_mqa_all_indices(uint32_t num_q_tokens, uint32_t sparse_block_kv,
+                                          uint32_t topk, uint32_t stride, void* metadata, void* indices) {
+    const auto code = std::format(R"(
+#include <deep_gemm/sparse_mqa_logits.hpp>
+using namespace deep_gemm;
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&sparse_mqa_all_indices<{}>);
+}}
+)", sparse_block_kv);
+    constexpr char name[] = "sparse_mqa_all_indices";
+    if (runtime->get_dry_run()) {
+        jit->compile_without_load(name, code);
+        return;
+    }
+    const auto kernel = jit->compile(name, code);
+    const uint32_t cores = std::min<uint32_t>(num_q_tokens, runtime->get_num_sms() * jit->device.get_num_vec_cores_per_ai_core());
+    jit->launch(kernel, {.num_blocks = static_cast<int>(cores), .num_ubuf_bytes = align(topk * 4u, 256u)},
+                metadata, num_q_tokens, topk, stride, indices);
+}
+
 static void launch_sparse_mqa_logits(
     uint32_t num_q_tokens, uint32_t num_heads, uint32_t weights_stride, uint32_t output_stride,
     void* q, void* kv, void* kv_sf, void* sf_q, void* weights, void* output,

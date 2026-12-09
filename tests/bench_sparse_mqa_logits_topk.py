@@ -108,7 +108,10 @@ def run_case(q_len, kv_len, capacity, heads, block, k, fp4, opts, edge=False):
     if edge:
         if not opts.baseline_only:
             # The fused operator breaks BF16 ties in favor of earlier compact columns.
-            torch.testing.assert_close(to_check[1][-1].cpu(), torch.arange(k, dtype=torch.int32))
+            n = min(k, int(lengths[-1].item()))
+            expected = torch.full((k,), torch.iinfo(torch.int32).max, dtype=torch.int32)
+            expected[:n] = torch.arange(n, dtype=torch.int32)
+            torch.testing.assert_close(to_check[1][-1].cpu(), expected)
         print(f'PASS ragged rows={q_len} kv={kv_len} block={block} k={k} fp4={fp4}', flush=True)
         return
     same_rows = '' if opts.baseline_only else int((ref.cpu() == to_check[1].cpu()).all(dim=1).sum().item())
@@ -177,6 +180,10 @@ def main():
     if not opts.skip_edges:
         for fp4, block in ((True, 8), (False, 16)):
             run_case(13, 2803, 65, 12, block, 17, fp4, opts, edge=True)
+            # All candidates fit, even for the longest row. Exercise padding with an
+            # unaligned k and an empty four-query group in the vector-only kernel.
+            run_case(13, 2803, 31, 12, block, 513, fp4, opts, edge=True)
+        run_case(13, 32769, 1024, 32, 8, 512, True, opts, edge=True)
     rows = []
     for kv in opts.kv:
         # 25% of physical blocks until the format's maximum column count is reached.

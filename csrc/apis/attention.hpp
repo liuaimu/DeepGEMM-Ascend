@@ -226,10 +226,16 @@ static torch::Tensor sparse_mqa_logits_forward(
     uint32_t row_capacity = 0;
     torch::Tensor workspace;
     if constexpr (kSelect) {
-        if (width <= 1024 || topk >= width)
+        if (std::min(width, num_kv_tokens) <= topk) {
+            launch_sparse_mqa_all_indices(num_q_tokens, sparse_block_kv, topk, stride, metadata.data_ptr(), output.data_ptr());
+            return output;
+        }
+        if (width <= 1024)
             row_capacity = 1024;
         else if (width <= 4096)
             row_capacity = 4096;
+        else if (is_fp4 && num_heads == 32 && sparse_block_kv == 8 && topk == 512 && width <= 8192)
+            row_capacity = 8192;
         else {
             row_capacity = 65536;
             // Each core finishes one independent Q block before reusing its scratch rows.
