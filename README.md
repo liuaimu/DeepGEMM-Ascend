@@ -65,6 +65,27 @@ The `bf16_gemm_nn` and `fp8_fp4_gemm_nn` interfaces take `A[M, K]` and `B[K, N]`
 deep_gemm.bf16_gemm_nn(a, b, c=bias, d=d)
 ```
 
+### Shifted mHC with expert routing
+
+`mega_mhc_gate` runs shifted mHC and routes its RMS-normalized BF16 activation in one Ascend kernel. Pass the same input tensors, scalar parameters and preallocated mHC outputs as for `mega_mhc`. The return value contains the int64 expert IDs and FP32 routing weights. Supply `out=(ids, weights)` to reuse existing routing buffers.
+
+```python
+ids, weights = deep_gemm.mega_mhc_gate(
+    **mhc_inputs, **mhc_outputs,
+    gate_weight=router_weight, num_topk=6,
+    bias=router_bias, routed_scaling_factor=1.5,
+)
+```
+
+On an Ascend 950DT, the default benchmark uses the hardware profiler to report MegaMHC, MegaGate and fused kernel durations. It checks the outputs against consecutive `mega_mhc` and `bf16_mega_gate` calls. The speedup is the sum of the two original kernel durations divided by the fused kernel duration.
+
+```bash
+PYTHONPATH=. python3 tests/test_mega_mhc_gate.py --tokens 80 --experts 128 --topk 3 --mode both --rounds 4 --repetitions 25
+PYTHONPATH=. python3 tests/test_mega_mhc_gate.py --tokens 96 --rounds 4 --repetitions 25
+```
+
+Use `--execution graph` to measure graph replay or `--execution eager` to include host dispatch.
+
 ### Utilities
 
 The library provides some utility functions besides the above kernels:

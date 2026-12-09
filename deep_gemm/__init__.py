@@ -71,7 +71,7 @@ from ._C import (
     einsum,
     fp8_einsum,
     # Mega mHC
-    mega_mhc,
+    mega_mhc, mega_mhc_gate,
     # Attention kernels
     fp8_fp4_mqa_logits,
     get_paged_mqa_logits_metadata,
