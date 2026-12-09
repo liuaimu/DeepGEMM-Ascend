@@ -208,6 +208,9 @@ __aicore__ inline void mqa_logits_core_impl(
     const MakeScheduler& make_scheduler, uint32_t topk = 0
 ) {
     constexpr bool kIsPaged = kPageSize != 0;
+    constexpr bool kDirectPageSF = kIsPaged && !kUseAscendKVLayout && kCompact && kIsFP4 &&
+                                   kNumHeads == 32 && kHeadDim == 128 && SPLIT_KV == 512;
+    constexpr bool kVectorPageSF = kIsPaged && !kUseAscendKVLayout && !kDirectPageSF;
     static_assert(kNumKVStages % 2 == 0, "SF stages alternate between two AIVs");
     static_assert(SPLIT_KV == 256 or SPLIT_KV == 512, "Unsupported MQA KV tile");
     static_assert(kNumHeads >= 4 and kNumHeads <= 64 and kNumHeads % 4 == 0,
@@ -258,7 +261,7 @@ __aicore__ inline void mqa_logits_core_impl(
     constexpr uint32_t kUBBudgetBytes = 248 * 1024;
     constexpr uint32_t kWeightStride = aligned(kNumHeads, kLogitsAlignElems);
     constexpr uint32_t kNumSFUBStages = kNumKVStages / 2;
-    constexpr uint32_t kSFUBRows = kIsPaged and !kUseAscendKVLayout ? SPLIT_KV : 0;
+    constexpr uint32_t kSFUBRows = kVectorPageSF ? SPLIT_KV : 0;
     constexpr uint32_t kSharedUBBytes = kNumWeightStages * kNumQTokensPerBlock * kWeightStride * sizeof(bfloat16_t)
         + kNumSFUBStages * kSFUBRows * kSFPairs * sizeof(int16_t) + asc_get_vf_len();
 
@@ -313,7 +316,7 @@ __aicore__ inline void mqa_logits_core_impl(
         set_flags<PIPE_MTE1, PIPE_MTE2, kNumKVStages, kKVEventBase>();
 
         // Keep SF ownership across Q blocks.
-        if constexpr (kIsPaged and !kUseAscendKVLayout)
+        if constexpr (kVectorPageSF)
             for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
                 set_intra_block(PIPE_MTE1, (stage_idx ^ 1u) & 1u, kSFIntraFlagBase + stage_idx);
 
@@ -425,6 +428,17 @@ __aicore__ inline void mqa_logits_core_impl(
                             copy_gm_to_l1<kUseAscendKVLayout>(
                                 page_dst, page_src, valid_rows, kHeadDim, kv_load_hint,
                                 num_batch, kPageSize, page_gap * scheduler.kv_page_stride_bytes);
+                            if constexpr (kDirectPageSF) {
+                                // DN2NZ transposes each 16-token fragment of [token, scale pair].
+                                // DATA and scales use the same physical page order in both L1 tiles.
+                                const auto scale_src = gm_ptr<int16_t, Major::K>(kSFPairs,
+                                    reinterpret_cast<uintptr_t>(sf_kv) + scheduler.get_kv_page_offset_bytes(first_page));
+                                const auto scale_dst = l1_sf_kv[kv_stage_idx].offset_bytes(
+                                    compact_page * kPageSize * kSFPairs * sizeof(int16_t));
+                                copy_gm_to_l1_mx(scale_dst, scale_src, kPageSize, kSFPairs, kv_load_hint,
+                                                num_batch, kPageSize * kSFPairs * sizeof(int16_t) / 32,
+                                                page_gap * scheduler.kv_page_stride_bytes);
+                            }
                         }
                     }
                 } else {
@@ -453,10 +467,10 @@ __aicore__ inline void mqa_logits_core_impl(
                                       kKVPageBytes / 32, kPageSize * kSFPairs * sizeof(int16_t) / 32);
                 } else {
                     copy_l1_to_l0b(l0b_tile, l1kv[kv_stage_idx], 0, 0);
-                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                    if constexpr (kVectorPageSF)
                         wait_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kSFIntraFlagBase + kv_stage_idx);
                     copy_l1_to_l0b_mx(l0b_tile, l1_sf_kv[kv_stage_idx], 0, 0, kHeadDim);
-                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                    if constexpr (kVectorPageSF)
                         set_intra_block(PIPE_MTE1, (kv_stage_idx ^ 1u) & 1u, kSFIntraFlagBase + kv_stage_idx);
                 }
                 asc_sync_notify(PIPE_MTE1, PIPE_M, event_t(kv_stage_idx % kNumL0BStages));
@@ -518,7 +532,7 @@ __aicore__ inline void mqa_logits_core_impl(
         constexpr uint32_t kSFLoadEventIdx = kNumWeightStages;
         constexpr uint32_t kSFStoreEventBase = 4;
         static_assert(kSFStoreEventBase + kNumSFUBStages <= 8);
-        if constexpr (kIsPaged and !kUseAscendKVLayout)
+        if constexpr (kVectorPageSF)
             set_flags<PIPE_MTE3, PIPE_MTE2, kNumSFUBStages, kSFLoadEventIdx>();
         uint32_t kv_stage_idx = 0;
 
@@ -532,7 +546,7 @@ __aicore__ inline void mqa_logits_core_impl(
         };
         QBlockInfo q_block_infos[kNumKVStages];
         const auto prefetch_sf_kv = [&](uint32_t kv_stage_idx) __aicore__ {
-            if constexpr (kIsPaged and !kUseAscendKVLayout) {
+            if constexpr (kVectorPageSF) {
                 const uint32_t sf_stage_idx = kv_stage_idx / 2;
                 if (sf_split_idx == num_sf_splits) {
                     if (!sf_scheduler.next_q_block(sf_q_block_idx, sf_kv_token_base, num_sf_splits)) {
@@ -579,7 +593,7 @@ __aicore__ inline void mqa_logits_core_impl(
             }
         };
         const auto publish_sf_kv = [&](uint32_t kv_stage_idx) __aicore__ {
-            if constexpr (kIsPaged and !kUseAscendKVLayout) {
+            if constexpr (kVectorPageSF) {
                 if (sub_id != ((kv_stage_idx ^ 1u) & 1u))
                     return;
                 const uint32_t sf_stage_idx = kv_stage_idx / 2;
@@ -598,7 +612,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event_t(kSFLoadEventIdx + sf_stage_idx));
             }
         };
-        if constexpr (kIsPaged and !kUseAscendKVLayout) {
+        if constexpr (kVectorPageSF) {
             for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
                 prefetch_sf_kv(stage_idx);
             for (uint32_t stage_idx = 0; stage_idx < kNumKVStages; ++ stage_idx)
@@ -806,7 +820,7 @@ __aicore__ inline void mqa_logits_core_impl(
 
         bool drain = false;
         while (!drain) {
-            if constexpr (kIsPaged and !kUseAscendKVLayout) {
+            if constexpr (kVectorPageSF) {
                 const auto& desc = q_block_infos[kv_stage_idx];
                 drain = desc.num_splits == 0;
                 if (!drain) {
@@ -835,7 +849,7 @@ __aicore__ inline void mqa_logits_core_impl(
             for (uint32_t kv_split_idx = 0; kv_split_idx < (drain ? 1u : num_kv_splits); ++ kv_split_idx) {
                 uint32_t kv_idx = 0, actual_kv = 0, issued_n = 0, reversed_pairs = 0;
                 if (!drain) {
-                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                    if constexpr (kVectorPageSF)
                         prefetch_sf_kv(kv_stage_idx);
                     kv_idx = scheduler.get_kv_token_offset(kv_token_base, kv_split_idx);
                     actual_kv = scheduler.get_num_kv_block_tokens(kv_token_base, kv_split_idx);
@@ -883,7 +897,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 }
 
                 if (!drain) {
-                    if constexpr (kIsPaged and !kUseAscendKVLayout)
+                    if constexpr (kVectorPageSF)
                         publish_sf_kv(kv_stage_idx);
                     kv_stage_idx = (kv_stage_idx + 1) % kNumKVStages;
                 }
@@ -940,7 +954,7 @@ __aicore__ inline void mqa_logits_core_impl(
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID2);
         store_pending_logits();
 
-        if constexpr (kIsPaged and !kUseAscendKVLayout) {
+        if constexpr (kVectorPageSF) {
             // Drain SF credits returned by AIC.
             for (uint32_t i = 0; i < kNumKVStages; ++ i)
                 if (sub_id == ((i ^ 1u) & 1u))
