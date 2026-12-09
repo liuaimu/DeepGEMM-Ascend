@@ -31,9 +31,11 @@ def quantize_q(values):
     t, heads, dim = values.shape
     groups = values.reshape(t, heads, dim // 32, 32)
     peak = groups.abs().amax(dim=-1)
-    raw_scale = torch.where(peak == 0, 1.0, peak / 6.0)
-    fraction, exponent = torch.frexp(raw_scale)
-    scale_byte = (127 + exponent - (fraction == 0.5).int()).clamp_min(1).byte()
+    # peak = fraction * 2**exponent. Since 6 = 0.75 * 2**3,
+    # this computes ceil(log2(peak / 6)) without underflowing peak / 6.
+    fraction, exponent = torch.frexp(peak)
+    scale_byte = (127 + exponent - 3 + (fraction > 0.75).int()).clamp_min(1)
+    scale_byte = torch.where(peak == 0, 127, scale_byte).byte()
     normalized = groups / torch.exp2(scale_byte.float() - 127).unsqueeze(-1)
     magnitude = normalized.abs()
     # Odd lower codes lose midpoint ties to their even upper neighbor.
@@ -52,16 +54,35 @@ def golden(inputs, softmax_scale):
         scales = torch.exp2(descale.reshape(rows, -1).float() - 127)
         return data.float() * scales.repeat_interleave(32, dim=1)
 
-    qr = decode(inputs['qr'], inputs['descale_qr'])
     wqb = decode(inputs['wqb'], inputs['descale_wqb'])
-    scores = (qr @ wqb.T).reshape(-1, 32, 128)
-    tail = scores[..., 64:]
-    pairs = tail.unflatten(-1, (32, 2))
-    rotated = torch.stack((-pairs[..., 1], pairs[..., 0]), dim=-1).flatten(-2)
-    scores[..., 64:] = tail * inputs['rope_cos'][:, None] + rotated * inputs['rope_sin'][:, None]
-    q, descale_q = quantize_q(scores)
-    w = (inputs['x'][:qr.size(0)].float() @ inputs['ww'].float().T) * softmax_scale
+    ww = inputs['ww'].float()
+    t = inputs['qr'].size(0)
+    q = torch.empty((t, 32, 64), dtype=torch.uint8)
+    descale_q = torch.empty((t, 32, 2, 2), dtype=torch.uint8)
+    w = torch.empty((t, 32), dtype=torch.float32)
+    # Bound FP32 score and quantization temporaries independently of the token
+    # count. The immutable weight matrices are decoded only once.
+    for start in range(0, t, 512):
+        rows = slice(start, min(start + 512, t))
+        qr = decode(inputs['qr'][rows], inputs['descale_qr'][rows])
+        scores = (qr @ wqb.T).reshape(-1, 32, 128)
+        tail = scores[..., 64:]
+        pairs = tail.unflatten(-1, (32, 2))
+        rotated = torch.stack((-pairs[..., 1], pairs[..., 0]), dim=-1).flatten(-2)
+        scores[..., 64:] = tail * inputs['rope_cos'][rows, None] + rotated * inputs['rope_sin'][rows, None]
+        q[rows], descale_q[rows] = quantize_q(scores)
+        w[rows] = (inputs['x'][rows].float() @ ww.T) * softmax_scale
     return q, descale_q, w
+
+
+def test_reference_scale_boundaries():
+    values = torch.zeros((1, 1, 128))
+    values[0, 0, ::32] = torch.tensor([
+        6., torch.nextafter(torch.tensor(6.), torch.tensor(7.)).item(),
+        torch.finfo(torch.float32).tiny, 0.,
+    ])
+    _, scales = quantize_q(values)
+    assert scales.flatten().tolist() == [127, 128, 1, 127]
 
 
 @pytest.fixture(scope='module')
@@ -86,7 +107,7 @@ def to_device(inputs, raw_bytes=False):
     return device_inputs
 
 
-@pytest.mark.parametrize('t', [1, 17, 128, 129, 257])
+@pytest.mark.parametrize('t', [96, 4096, 1, 17, 128, 129, 257])
 def test_projections(operator, t):
     inputs = make_inputs(t)
     scale = -0.125
@@ -143,6 +164,22 @@ def test_preallocated_outputs(operator):
         assert (backing[..., 1::2].cpu() == 59).all()
 
 
+def test_zero_lanes_next_to_minimum_normal(operator):
+    inputs = make_inputs(1)
+    qr = torch.zeros(1, 1280)
+    qr[0, 0] = 1
+    wqb = torch.zeros(4096, 1280)
+    wqb[:6, 0] = torch.tensor([1., 0., -1., 0., 6., 0.])
+    inputs['qr'] = qr.to(torch.float8_e4m3fn)
+    inputs['wqb'] = wqb.to(torch.float8_e4m3fn)
+    # Two scale bytes of 64 give an exact 2**-126 product.
+    inputs['descale_qr'].fill_(64)
+    inputs['descale_wqb'].fill_(64)
+    q, sf, _ = operator(**to_device(inputs), softmax_scale=1.)
+    assert sf.cpu()[0, 0, 0, 0].item() == 1
+    assert q.cpu()[0, 0, :4].tolist() == [2, 10, 7, 0]
+
+
 def test_rejects_invalid_inputs(operator):
     inputs = make_inputs(3)
     tensors = to_device(inputs)
@@ -152,6 +189,8 @@ def test_rejects_invalid_inputs(operator):
         {'x': tensors['x'][:2]},
         {'rope_cos': tensors['rope_cos'][:, :32]},
         {'descale_qr': tensors['descale_qr'][:, :-1].contiguous()},
+        {'q': torch.empty((3, 32, 63), device='npu', dtype=torch.uint8)},
+        {'w': torch.empty((3, 32), device='npu', dtype=torch.bfloat16)},
     )
     for changes in invalid:
         with pytest.raises((RuntimeError, ValueError)):

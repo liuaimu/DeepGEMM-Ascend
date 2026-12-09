@@ -4,96 +4,101 @@
 
 namespace deep_gemm::ipqw {
 
-// FIX owns [0,16 KiB). Each AIV receives at most 32 rows of one head.
-inline constexpr uint32_t kEpilogueRows = 32;
+// FIX alternates two 64-KiB score buffers for a 64-row, two-head projection.
+inline constexpr uint32_t kEpilogueRows = 64;
 inline constexpr uint32_t kRopeChannels = 64;
 inline constexpr uint32_t kPackedHead = 64;
 inline constexpr uint32_t kHeads = 32;
 inline constexpr uint32_t kGroupCount = 4;
-inline constexpr uint32_t kSinOffset = 64 * 1024;
+inline constexpr uint32_t kSinOffset = 128 * 1024;
 inline constexpr uint32_t kCosOffset = kSinOffset + kEpilogueRows * kRopeChannels * sizeof(float);
 inline constexpr uint32_t kPackedOffset = kCosOffset + kEpilogueRows * kRopeChannels * sizeof(float);
 inline constexpr uint32_t kScaleOffset = kPackedOffset + kEpilogueRows * kPackedHead;
-// Each 4-byte scale record starts at a UB datablock boundary for strided DMA.
+// Single-head scale rows use a 32-byte UB pitch for the strided GM copy.
 inline constexpr uint32_t kScalePitch = 32;
 static_assert(kScaleOffset + kEpilogueRows * kScalePitch <= 248 * 1024);
 
-template <uint32_t Upper, int32_t Midpoint>
-__simd_callee__ inline void round_e2m1_boundary(vector_uint32_t& code, vector_int32_t key, vector_bool mask) {
-    vector_bool above;
-    if constexpr ((Upper & 1) == 0)
-        asc_ge_scalar(above, key, Midpoint, mask);
-    else
-        asc_gt_scalar(above, key, Midpoint, mask);
-    vector_uint32_t upper;
-    asc_duplicate_scalar(upper, Upper);
-    asc_select(code, upper, code, above);
+// All E2M1 midpoints and the 1.5 * 2^e scale boundary are exactly
+// representable in BF16 with an even low bit. Round-to-odd preserves both
+// exact equalities and the side of a boundary for any finite FP32 lane.
+__simd_callee__ inline void quantize_head(vector_float plain_channels, vector_float rotary_channels,
+                                         vector_uint16_t group_index, __ubuf__ uint8_t* packed,
+                                         __ubuf__ uint32_t* scale_output) {
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    const auto low_64 = asc_create_mask_b16(PAT_VL64);
+    vector_uint16_t low, high, sticky, mask, magnitude;
+    asc_deintlv(low, high, reinterpret_cast<vector_uint16_t&>(plain_channels),
+                reinterpret_cast<vector_uint16_t&>(rotary_channels));
+    asc_min_scalar(sticky, low, uint16_t{1}, all);
+    asc_duplicate_scalar(mask, uint16_t{0x7fff});
+    asc_and(magnitude, high, mask, all);
+    asc_or(magnitude, magnitude, sticky, all);
+
+    vector_uint16_t even, odd, pairs, amax, scale, unit;
+    asc_deintlv(even, odd, magnitude, magnitude);
+    asc_max(pairs, even, odd, all);
+    // Sixteen adjacent pair maxima occupy one 32-byte block and cover a group of 32.
+    asc_reduce_max_datablock(amax, pairs, all);
+    const auto four = asc_create_mask_b16(PAT_VL4);
+    vector_bool is_zero;
+    asc_eq_scalar(is_zero, amax, uint16_t{0}, four);
+    // Adding 0x3f carries into the BF16 exponent only above a 1.5 significand.
+    asc_add_scalar(scale, amax, uint16_t{0x3f}, four);
+    asc_shiftright_scalar(scale, scale, 7, four);
+    auto& biased_exponent = reinterpret_cast<vector_int16_t&>(scale);
+    asc_add_scalar(biased_exponent, biased_exponent, int16_t{-2}, four);
+    asc_max_scalar(biased_exponent, biased_exponent, int16_t{1}, four);
+    asc_duplicate_scalar(unit, uint16_t{127});
+    asc_select(scale, unit, scale, is_zero);
+    vector_uint8_t scale_bytes;
+    asc_pack_to_low(scale_bytes, scale);
+    asc_storealign_1st(scale_output, reinterpret_cast<vector_uint32_t&>(scale_bytes));
+
+    vector_int16_t delta, normalized;
+    asc_add_scalar(delta, biased_exponent, int16_t{-127}, four);
+    asc_shiftleft_scalar(delta, delta, 7, four);
+    vector_uint16_t per_lane_delta;
+    asc_gather(per_lane_delta, reinterpret_cast<vector_uint16_t&>(delta), group_index);
+    // A subnormal has no implicit leading one. For its 7-bit significand m,
+    // use (2*m - 128) for m >= 64 and (4*m - 256) below 64. This retains
+    // the 0.25 and 0.75 midpoint comparisons at the smallest group scales.
+    vector_bool subnormal;
+    vector_int16_t sub_key, lower, magnitude_key;
+    asc_lt_scalar(subnormal, magnitude, uint16_t{128}, all);
+    asc_shiftleft_scalar(sub_key, reinterpret_cast<vector_int16_t&>(magnitude), 1, all);
+    asc_add_scalar(sub_key, sub_key, int16_t{-128}, all);
+    asc_min_scalar(lower, sub_key, int16_t{0}, all);
+    asc_add(sub_key, sub_key, lower, all);
+    asc_select(magnitude_key, sub_key, reinterpret_cast<vector_int16_t&>(magnitude), subnormal);
+    asc_sub(normalized, magnitude_key, reinterpret_cast<vector_int16_t&>(per_lane_delta), all);
+    asc_max_scalar(normalized, normalized, int16_t{0}, all);
+    vector_fp4x2_e2m1_t fp4;
+    asc_bfloat162e2m1x2_rn(fp4, reinterpret_cast<vector_bfloat16_t&>(normalized),
+                         all, ASC_DISPERSE_FIRST_QUARTER);
+
+    // An exact negative zero has no sign in the reference. A negative nonzero
+    // retains its sign even if its magnitude rounds to zero.
+    vector_uint16_t sign, eight, zero;
+    vector_bool is_nonzero;
+    asc_gt_scalar(is_nonzero, magnitude, uint16_t{0}, all);
+    asc_shiftright_scalar(sign, high, 12, all);
+    asc_duplicate_scalar(eight, uint16_t{8});
+    asc_and(sign, sign, eight, all);
+    asc_duplicate_scalar(zero, uint16_t{0});
+    asc_select(sign, sign, zero, is_nonzero);
+    vector_uint16_t nibbles;
+    // Preserve the converter's full packed result while inserting the sign bits.
+    asc_or(nibbles, reinterpret_cast<vector_uint16_t&>(fp4), sign, all);
+    asc_deintlv(even, odd, nibbles, nibbles);
+    asc_shiftleft_scalar(odd, odd, 4, low_64);
+    asc_or(even, even, odd, low_64);
+    asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(packed), even, low_64);
 }
 
-// Encode 64 FP32 lanes as two independently scaled MX32 groups.
-__simd_callee__ inline void quantize_pair(vector_float values, __ubuf__ uint8_t* packed,
-                                         vector_uint32_t& scale_pair) {
-    const auto all = asc_create_mask_b32(PAT_ALL);
-    const auto low = asc_create_mask_b32(PAT_VL32);
-    const auto high = asc_not(low, all);
-
-    vector_uint32_t mag, lo_max, hi_max, amax;
-    asc_abs(reinterpret_cast<vector_float&>(mag), values, all);
-    asc_reduce_max(lo_max, mag, low);
-    asc_reduce_max(hi_max, mag, high);
-    asc_duplicate(lo_max, lo_max, all);
-    asc_duplicate(hi_max, hi_max, all);
-    asc_select(amax, lo_max, hi_max, low);
-
-    // ceil(log2(amax/6)): subtract two from the biased exponent, adding
-    // one if the significand exceeds 1.5. An all-zero group uses scale 1.
-    vector_bool zero_group;
-    vector_uint32_t biased, unit;
-    asc_eq_scalar(zero_group, amax, 0u, all);
-    asc_add_scalar(biased, amax, 0x003fffffu, all);
-    asc_shiftright_scalar(biased, biased, 23, all);
-    auto& exponent = reinterpret_cast<vector_int32_t&>(biased);
-    asc_add_scalar(exponent, exponent, -2, all);
-    asc_max_scalar(exponent, exponent, 1, all);
-    asc_duplicate_scalar(unit, 127u);
-    asc_select(biased, unit, biased, zero_group);
-
-    vector_uint32_t second_group, high_scale;
-    asc_duplicate_scalar(second_group, 32u);
-    asc_gather(high_scale, biased, second_group);
-    asc_shiftleft_scalar(high_scale, high_scale, 8, all);
-    asc_or(scale_pair, biased, high_scale, all);  // lane 0 holds both bytes
-
-    // Subtracting the scale exponent from the FP32 magnitude bits gives
-    // the same ordered comparison key as the reference's folded LUT.
-    vector_int32_t delta, key;
-    asc_add_scalar(delta, exponent, -127, all);
-    asc_shiftleft_scalar(delta, delta, 23, all);
-    asc_sub(key, reinterpret_cast<vector_int32_t&>(mag), delta, all);
-    vector_uint32_t code;
-    asc_duplicate_scalar(code, 0u);
-    round_e2m1_boundary<1, 0x3e800000>(code, key, all);  // 0.25
-    round_e2m1_boundary<2, 0x3f400000>(code, key, all);  // 0.75
-    round_e2m1_boundary<3, 0x3fa00000>(code, key, all);  // 1.25
-    round_e2m1_boundary<4, 0x3fe00000>(code, key, all);  // 1.75
-    round_e2m1_boundary<5, 0x40200000>(code, key, all);  // 2.5
-    round_e2m1_boundary<6, 0x40600000>(code, key, all);  // 3.5
-    round_e2m1_boundary<7, 0x40a00000>(code, key, all);  // 5
-
-    vector_bool negative;
-    vector_uint32_t signed_code, even, odd;
-    asc_lt_scalar(negative, values, 0.0f, all);
-    asc_add_scalar(signed_code, code, 8u, all);
-    asc_select(code, signed_code, code, negative);
-    asc_deintlv(even, odd, code, code);
-    asc_shiftleft_scalar(odd, odd, 4, low);
-    asc_or(even, even, odd, low);
-    asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(packed), even, low);
-}
-
+template <uint32_t HeadsPerGroup = 1>
 __simd_vf__ inline void vf_finish_q(__ubuf__ float* scores, __ubuf__ float* sin_table,
                                     __ubuf__ float* cos_table, __ubuf__ uint8_t* packed,
-                                    __ubuf__ uint8_t* scale_bytes, uint32_t rows) {
+                                    __ubuf__ uint8_t* scale_bytes, uint32_t rows, uint32_t score_stride = 128) {
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t lane;
     vector_uint32_t one, partner, even_sign;
@@ -102,11 +107,16 @@ __simd_vf__ inline void vf_finish_q(__ubuf__ float* scores, __ubuf__ float* sin_
     asc_xor(partner, reinterpret_cast<vector_uint32_t&>(lane), one, all);
     asc_shiftleft_scalar(even_sign, partner, 31, all);
 
+    vector_int16_t fp4_lanes;
+    vector_uint16_t groups;
+    asc_arange(fp4_lanes, int16_t{0});
+    asc_shiftright_scalar(groups, reinterpret_cast<vector_uint16_t&>(fp4_lanes), 5,
+                          asc_create_mask_b16(PAT_ALL));
     for (uint32_t r = 0; r < rows; ++r) {
         vector_float first, tail, sine, cosine, rotated;
-        vector_uint32_t paired, scales0, scales1;
-        asc_loadalign(first, scores + r * 128);
-        asc_loadalign(tail, scores + r * 128 + 64);
+        vector_uint32_t paired;
+        asc_loadalign(first, scores + r * score_stride);
+        asc_loadalign(tail, scores + r * score_stride + 64);
         asc_loadalign(sine, sin_table + r * 64);
         asc_loadalign(cosine, cos_table + r * 64);
         asc_gather(paired, reinterpret_cast<vector_uint32_t&>(tail), partner);
@@ -114,11 +124,9 @@ __simd_vf__ inline void vf_finish_q(__ubuf__ float* scores, __ubuf__ float* sin_
         asc_mul(rotated, tail, cosine, all);
         asc_mula(rotated, reinterpret_cast<vector_float&>(paired), sine, all);
 
-        quantize_pair(first, packed + r * kPackedHead, scales0);
-        quantize_pair(rotated, packed + r * kPackedHead + 32, scales1);
-        asc_shiftleft_scalar(scales1, scales1, 16, all);
-        asc_or(scales0, scales0, scales1, all);
-        asc_storealign_1st(reinterpret_cast<__ubuf__ uint32_t*>(scale_bytes + r * kScalePitch), scales0);
+        auto* head_scales = scale_bytes + r * aligned(HeadsPerGroup * 4u, 32u);
+        quantize_head(first, rotated, groups, packed + r * kPackedHead * HeadsPerGroup,
+                      reinterpret_cast<__ubuf__ uint32_t*>(head_scales));
     }
 }
 
