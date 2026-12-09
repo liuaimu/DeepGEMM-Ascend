@@ -112,7 +112,13 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
                                              uint32_t tokens, uint32_t& sequence) {
-    constexpr uint32_t kM = 128, kN = 256, kK = 1280, kWindow = 640, kMadK = 128;
+    constexpr uint32_t kM = 128, kN = 256, kK = 1280, kMadK = 128;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // Start the short, two-head projection after its first 64 KiB weight window.
+    constexpr uint32_t kWindow = kGroupHeads == 2 ? 256 : 640;
+#else
+    constexpr uint32_t kWindow = 640;
+#endif
     constexpr uint32_t kHeadsPerProjection = kN / 128;
     constexpr uint32_t kGroups = 32 / kGroupHeads, kWindows = kK / kWindow;
     constexpr uint32_t kMaxRowsPerAiv = kM / 2;
