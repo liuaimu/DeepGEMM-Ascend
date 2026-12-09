@@ -61,7 +61,7 @@ def collect(opts):
         torch.npu.synchronize()
 
 
-def read_tasks(path):
+def read_device_tasks(path):
     if path.is_dir():
         matches = list(path.rglob('kernel_details.csv'))
         if len(matches) != 1:
@@ -76,24 +76,15 @@ def read_tasks(path):
         tasks = []
         for row in reader:
             name = row['Name']
-            lower_name = name.lower()
-            if 'sparse_mqa_all_indices' in lower_name:
-                kind = 'fused'
-            elif 'sparse_mqa_logits_impl' in lower_name:
-                kind = 'sparse' if 'ELj0EE' in name else 'fused'
-            elif 'select' in lower_name or 'topk' in lower_name:
-                kind = 'select'
-            else:
-                raise ValueError(f'unexpected task at CSV line {reader.line_num}: {name!r}')
             start, duration = Decimal(row['Start Time(us)'].strip()), Decimal(row[duration_col].strip())
             if not start.is_finite() or not duration.is_finite() or duration <= 0:
                 raise ValueError(f'invalid task time at CSV line {reader.line_num}: {start}, {duration}')
-            tasks.append((start, kind, duration, name))
+            tasks.append((start, duration, name))
     return sorted(tasks, key=lambda task: task[0])
 
 
 def analyze(path, opts):
-    tasks = read_tasks(path)
+    tasks = read_device_tasks(path)
     expected = 3 * len(opts.kv) * opts.rounds
     if len(tasks) != expected:
         raise ValueError(f'found {len(tasks)} device tasks, expected {expected} for these KV lengths and rounds')
@@ -102,7 +93,16 @@ def analyze(path, opts):
     for r, kv, path_name in schedule(opts.kv, opts.rounds):
         sample = samples[kv]
         for expected_kind in (('sparse', 'select') if path_name == 'chain' else ('fused',)):
-            start, kind, duration, name = tasks[idx]
+            start, duration, name = tasks[idx]
+            lower_name = name.lower()
+            if 'sparse_mqa_all_indices' in lower_name:
+                kind = 'fused'
+            elif 'sparse_mqa_logits_impl' in lower_name:
+                kind = 'sparse' if 'ELj0EE' in name else 'fused'
+            elif 'select' in lower_name or 'topk' in lower_name:
+                kind = 'select'
+            else:
+                raise ValueError(f'unexpected task {idx + 1}: {name!r}')
             if kind != expected_kind:
                 raise ValueError(f'task {idx + 1} (round {r + 1}, KV={kv}, {start} us): '
                                  f'expected {expected_kind}, found {name!r}')
