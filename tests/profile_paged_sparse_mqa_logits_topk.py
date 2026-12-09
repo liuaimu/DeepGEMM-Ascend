@@ -82,10 +82,10 @@ def kernel_kind(name):
                     values.append(int(arg.rstrip('ul')))
         else:
             values = []
-        # The original logits kernel has six arguments. The fusion adds Select and AllFit.
-        if len(values) in (6, 8) and values[0] in (0, 1):
+        # Original logits, fused, and fused with an explicit per-row UB capacity.
+        if len(values) in (6, 8, 9) and values[0] in (0, 1):
             phase = 'first' if values[0] else 'reuse'
-            flags = (0, 0) if len(values) == 6 else tuple(values[6:])
+            flags = (0, 0) if len(values) == 6 else tuple(values[6:8])
             operations = {(0, 0): 'sparse', (1, 0): 'fused', (1, 1): 'gather_all_indices'}
             if flags in operations:
                 return phase, operations[flags]

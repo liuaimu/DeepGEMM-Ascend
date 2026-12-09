@@ -217,7 +217,8 @@ def main():
     torch.npu.set_device(opts.device)
     if not opts.skip_edges:
         for fp8, page, block, capacity, k, heads in [(False, 128, 8, 32, 17, 12), (True, 64, 16, 16, 513, 12),
-                                                     (False, 128, 8, 2048, 512, 12), (True, 64, 16, 1024, 4096, 32)]:
+                                                     (False, 128, 8, 2048, 512, 12), (True, 64, 16, 1024, 4096, 32),
+                                                     (False, 128, 8, 256, 1024, 32)]:
             edges = argparse.Namespace(**{**vars(opts), 'fp8': fp8, 'page': page, 'block': block, 'heads': heads})
             run_case(11, 16513, capacity, k, edges, edge=True)
     records = []

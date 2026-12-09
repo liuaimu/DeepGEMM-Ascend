@@ -199,7 +199,7 @@ __global__ __vector__ void paged_sparse_mqa_all_indices(
 }
 
 template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride,
-          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false>
+          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens>
 __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     uint32_t weights_stride, uint32_t logits_stride,
     __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
@@ -212,7 +212,8 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     constexpr uint32_t kSplitKV = get_split_kv(true, kIsFP4);
     constexpr uint32_t kDataBytes = kIsFP4 ? 64 : 128, kTokenBytes = kDataBytes + kSparseSFBytes;
     static_assert(kNumHeads >= 4 && kNumHeads <= kNumMaxHeads && kNumHeads % 4 == 0);
-    constexpr uint32_t kNumScoreStages = kFirst ? 1 : 2;
+    constexpr bool kShortFirst = kFirst && kSelect && !kAllFit && kLocalTokens < kMaxOutputTokens;
+    constexpr uint32_t kNumScoreStages = kFirst && !kShortFirst ? 1 : 2;
     constexpr uint32_t kNumKVStages = 6;
     constexpr uint32_t kPageBytes = kCompactPageTokens * kTokenBytes;
     constexpr uint32_t kKVStageBytes = kSplitKV * (kFirst ? kDataBytes : kTokenBytes);
@@ -231,10 +232,10 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     constexpr l0c_ptr<float> l0c(2 * kHeadPitch, kSplitKV);
     constexpr ub_ptr<bfloat16_t> ub_score(2 * kHeadPitch, kSplitKV);
     constexpr ub_ptr<bfloat16_t> ub_weights(1, aligned(2 * kNumHeads, 16u), ub_score.offset(kNumScoreStages));
-    constexpr ub_ptr<bfloat16_t> ub_q_block_logits(1, 2 * kMaxOutputTokens, ub_weights.offset(1));
-    constexpr ub_ptr<uint16_t> ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, ub_q_block_logits.offset(1));
+    constexpr ub_ptr<bfloat16_t> ub_q_block_logits(1, 2 * kLocalTokens, ub_weights.offset(1));
+    constexpr ub_ptr<uint16_t> ub_mapping(1, 2 * kLocalTokens / kSparseBlockKV + 128, ub_q_block_logits.offset(1));
     constexpr ub_ptr<bfloat16_t> next_weights(1, aligned(2 * kNumHeads, 16u), ub_mapping.offset(1));
-    constexpr ub_ptr<uint16_t> next_ub_mapping(1, 2 * kMaxOutputTokens / kSparseBlockKV + 128, next_weights.offset(1));
+    constexpr ub_ptr<uint16_t> next_ub_mapping(1, 2 * kLocalTokens / kSparseBlockKV + 128, next_weights.offset(1));
     static_assert(next_ub_mapping.offset(1) <= kSparseUBBytes);
     // Two kSplitKV/2-row chunks, each holding RAW DATA/SF and its converted copy.
     constexpr ub_ptr<uint8_t> ub_first_scratch(1, 2 * kSplitKV * kTokenBytes,
@@ -244,7 +245,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
     constexpr ub_ptr<uint16_t> spare_positions(1, mqa_topk::kMaxK, kPositionBase);
     constexpr bool kPositionsInMapping = ub_mapping.size_per_stage() >= mqa_topk::kMaxK * sizeof(uint16_t);
     static_assert(!kSelect || kPositionsInMapping || spare_positions.offset(1) <= kSparseUBBytes);
-    static_assert(mqa_topk::kMaxK * sizeof(int32_t) <= kMaxOutputTokens * sizeof(bfloat16_t));
+    static_assert(kShortFirst || mqa_topk::kMaxK * sizeof(int32_t) <= kLocalTokens * sizeof(bfloat16_t));
     static_assert(l1_sf_kv.offset(kNumKVStages) <= L1SizeBytes);
     static_assert(single.offset(4) <= L0ASizeBytes && l0c.offset(2) <= L0CSizeBytes);
     asc_init();
@@ -502,9 +503,15 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                 copy_gm_to_ub(dst_weights, weights + static_cast<uint64_t>(query_begin + aiv_idx * 2) * weights_stride,
                               weights_stride == kNumHeads ? 1 : num_owned_queries, weights_stride == kNumHeads ? num_owned_queries * kNumHeads : kNumHeads,
                               static_cast<uint64_t>(weights_stride == kNumHeads ? num_owned_queries * kNumHeads : weights_stride) * sizeof(bfloat16_t));
-                copy_gm_to_ub(dst_mapping, mapping + static_cast<uint64_t>(query_begin + aiv_idx * 2) * (kMaxOutputTokens / kSparseBlockKV),
-                              1, num_owned_queries * (kMaxOutputTokens / kSparseBlockKV), num_owned_queries * (kMaxOutputTokens / kSparseBlockKV) * sizeof(uint16_t),
-                              asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                constexpr uint32_t kGlobalMapStride = kMaxOutputTokens / kSparseBlockKV;
+                constexpr uint32_t kLocalMapStride = kLocalTokens / kSparseBlockKV;
+                auto* src_mapping = mapping + static_cast<uint64_t>(query_begin + aiv_idx * 2) * kGlobalMapStride;
+                if constexpr (kShortFirst)
+                    copy_gm_to_ub(dst_mapping, src_mapping, num_owned_queries, kLocalMapStride,
+                                  kGlobalMapStride * sizeof(uint16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                else
+                    copy_gm_to_ub(dst_mapping, src_mapping, 1, num_owned_queries * kGlobalMapStride,
+                                  num_owned_queries * kGlobalMapStride * sizeof(uint16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
             }
             asc_sync_notify(PIPE_MTE2, PIPE_V, event);
         };
@@ -543,15 +550,23 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                         // Keep VF selection counts independent to avoid compiler-generated stack spills.
                         const auto control = reinterpret_cast<__gm__ volatile uint32_t*>(&kv_split->control);
                         const uint32_t num_blocks1 = (*control >> SplitKV::kNumBlocksShift) & 127u;
-                        const uint32_t begin0 = (kv_split->map_begins[pair_idx] & 65535u);
-                        const uint32_t begin1 = (kv_split->map_begins[pair_idx] >> 16);
+                        const auto local_map = [](uint32_t offset) __aicore__ {
+                            if constexpr (kShortFirst) {
+                                constexpr uint32_t global_stride = kMaxOutputTokens / kSparseBlockKV;
+                                if (offset >= global_stride)
+                                    return offset - global_stride + kLocalTokens / kSparseBlockKV;
+                            }
+                            return offset;
+                        };
+                        const uint32_t begin0 = local_map(kv_split->map_begins[pair_idx] & 65535u);
+                        const uint32_t begin1 = local_map(kv_split->map_begins[pair_idx] >> 16);
                         if (query_mask == 3)
-                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 2>(
+                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 2, kLocalTokens>(
                                 ub_score[score_stage_idx].ptr(), current_weights, ub_q_block_logits.ptr(), current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[0], output_begins[1]);
                         else
-                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 1>(
+                            vf_sparse_mqa_logits_reduce_scatter<kSparseBlockKV, kNumElems, kNumHeads, 1, kLocalTokens>(
                                 ub_score[score_stage_idx].ptr(), current_weights + (query_mask == 2 ? kNumHeads : 0),
-                                ub_q_block_logits.ptr() + (query_mask == 2 ? kMaxOutputTokens : 0),
+                                ub_q_block_logits.ptr() + (query_mask == 2 ? kLocalTokens : 0),
                                 current_mapping, begin0, begin1, num_blocks, num_blocks1, output_begins[query_mask == 2], 0);
                     };
                     switch (issued_n) {
@@ -580,7 +595,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
                         if (!count)
                             continue;
                         const uint32_t row = query_begin + q_idx;
-                        auto* scores = ub_q_block_logits.ptr() + local_query_idx * kMaxOutputTokens;
+                        auto* scores = ub_q_block_logits.ptr() + local_query_idx * kLocalTokens;
                         if constexpr (kSelect) {
                             const uint32_t info = row_info[row], valid = info & 65535u;
                             if (valid <= topk)
@@ -626,7 +641,7 @@ __global__ __mix__(1, 2) void paged_sparse_mqa_logits_impl(
             for (uint32_t row = 2 * block_idx + aiv_idx; row < num_q_tokens; row += 2 * get_block_num()) {
                 const uint32_t info = row_info[row], valid = info & 65535u;
                 auto* dst = indices + static_cast<uint64_t>(row) * logits_stride;
-                auto* positions = reinterpret_cast<__ubuf__ uint16_t*>(ub_q_block_logits.ptr() + kMaxOutputTokens);
+                auto* positions = reinterpret_cast<__ubuf__ uint16_t*>(ub_q_block_logits.ptr() + kLocalTokens);
                 auto* packed = reinterpret_cast<__ubuf__ int32_t*>(ub_q_block_logits.ptr());
                 if (valid <= topk) {
                     mqa_topk::finish_row(nullptr, nullptr, packed, dst, valid, topk);
