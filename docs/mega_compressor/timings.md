@@ -17,9 +17,40 @@
 
 DSL 核心来自 cannbot-dsl 的 `samples/attention/mega_compressor/mega_compressor.py`，包含投影、压缩、ring 更新和 RMSNorm。它与缓存格式无关，每个形状只测一次。DSL＋拆分尾段是在核心返回后执行 RoPE、动态量化、物理 slot 写入，并在 decode 恢复返回布局，按完整调用计时。96×1 由三次 32×1 串行调用完成，16×6 直接使用 BSH，1×4096 使用 TH。96×1 的耗时已覆盖全部 96 个 token。
 
-## DeepInfer 小算子基线
+## DeepInfer 整模 profiling
 
-参考 `DeepInfer/deepinfer/model_executor/models/v4_modules/compress.py` 的单卡 C2 主缓存路径。计时脚本默认按下表的三个调用执行。本轮按要求暂不运行 DeepInfer，六个用例相对该基线的 2× 目标均待验证。
+数据取自 `a5_16_200:/home/l00833134/00Agent/DeepInfer/data` 中已有的两份 Excel。Decode 表共有 601 条设备记录，Prefill 表有 1102 条。每份都出现三组 C2 压缩。下表为三次出现的设备耗时中位数，单位为 µs。小计和合计先在每次出现内相加，再取中位数。
+
+| 主 KV 路径 | Decode，96 token | Prefill，4096 token |
+|---|---:|---:|
+| 共享 BF16 投影，5120 → 1056 | 14.633 | 109.585 |
+| 更新 FP32 ring | 7.503 | 4.087 |
+| C2 加权压缩 | 3.048 | 18.585 |
+| RMSNorm、RoPE、动态量化、写 cmpKV | 4.504 | 9.177 |
+| 压缩两次发射小计 | 10.612 | 23.177 |
+| 投影后的主 KV 三次发射小计 | 14.798 | 32.354 |
+| 含共享投影的四次发射合计 | 29.314 | 141.712 |
+
+**实际发射顺序。** Decode 的 `_compress_and_update_state_decode_kernel` 先写 ring，随后 `_kernel_1` 从 ring 读取压缩窗口并做 pooling。Prefill 的 `_compress_and_update_state_prefill_kernel` 先做 pooling，再由 `_kernel_1` 保存序列尾部状态。两者的下一个 `_fused_norm_rope_cast_store_kvcache_kernel` 均对应主 KV 尾段，保留 RoPE 前的 RMSNorm 并写 cmpKV。归属依据是三组重复的发射顺序，以及 DeepInfer 的 `v4_modules/attn.py`、`v4_modules/compress.py`、`v4_modules/index_attn.py` 和 `tilelang_ops/asc/compress.py` 调用顺序。
+
+**投影与索引分支。** 每组上游都有 `bf16_gemm_impl`，符号携带 N=1056、K=5120。紧接的 Slice 显示 Decode 为 `[96,1056] → [96,32]`，Prefill 为 `[4096,1056] → [4096,32]`。结合 DeepInfer 的权重拼接顺序，1056 列包含 gate 512、latent 512 和 index weights 32。四次发射合计计入整个共享投影。投影后的 32 列 Slice 和 Cast 属于 index weights。主 KV 尾段后紧邻的同名 kernel 对应 index-Q，其耗时中位数分别是 7.230 和 41.999 µs。随后还有 index-K 投影和变换。这些索引分支的耗时均从主 KV 小计中排除。
+
+**逐次核对。** Excel 行号依次列出共享投影、第一段压缩、第二段压缩和主 KV 尾段。四段的设备执行时间排除了中间穿插的 Q/索引工作和等待时间。工作簿未记录自定义尾段的输入形状、主缓存量化格式，也未直接标明 compressor 的 B×S 拆分。因此这两组样本支持 96 / 4096 token 的现场耗时对照，无法据此分别判定受控基准六个用例的 2× 目标。
+
+| 场景 | 出现序号 | Excel 行号 | 投影后小计（µs） | 含共享投影合计（µs） |
+|---|---:|---|---:|---:|
+| Decode | 1 | 45、52、53、54 | 14.798 | 29.314 |
+| Decode | 2 | 119、126、127、128 | 15.147 | 30.272 |
+| Decode | 3 | 200、207、208、209 | 13.794 | 28.427 |
+| Prefill | 1 | 63、70、71、72 | 32.354 | 141.712 |
+| Prefill | 2 | 281、288、289、290 | 32.561 | 142.146 |
+| Prefill | 3 | 507、514、515、516 | 30.720 | 140.632 |
+
+Decode 源表为 `kernel_details-DeepInfer-D.xlsx`，SHA-256 为 `6098f48e66315253651434cfa82e4d74e06784100f0b2186bcac46b86a108340`。Prefill 源表为 `kernel_details-P-deepseek.xlsx`，SHA-256 为 `0942d355b836abad72eeab777972713e52befeecc54777e6b7d582d82d762937`。摘录保留原始 kernel 符号、Excel 行号、开始时间、耗时及形状字段，共 54 行，含用于辨识同名算子的索引分支记录。[整模 profiling 摘录](../../benchmarks/mega_compressor_deepinfer_model_profile.csv)
+
+## DeepInfer 独立小算子基准
+
+参考 `DeepInfer/deepinfer/model_executor/models/v4_modules/compress.py` 的单卡 C2 主缓存路径。计时脚本默认按下表的三个调用执行，投影宽度为主 KV 的 1024 列。该基准尚未单独运行。上节的整模记录包含共享的 32 列 index weights。
 
 | 调用 | 作用 | 本轮耗时 |
 |---|---|---|
