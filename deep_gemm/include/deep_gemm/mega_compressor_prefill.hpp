@@ -37,7 +37,8 @@ __aicore__ inline void project_prefill_tiles(const Args& a, uint32_t first) {
     constexpr ub_ptr<float> output(kProjectionRows / 2, kProjectionCols, kPrefillTileOffset);
     static_assert(l1b.offset(2 * stages) <= L1SizeBytes && l0a.offset(2) <= L0ASizeBytes);
     static_assert(l0b.offset(2) <= L0BSizeBytes && l0c.offset(2) <= L0CSizeBytes);
-    static_assert(output.offset(2) <= 131328 && 131328 <= UBSizeBytes);
+    static_assert(output.offset(2) <= kPrefillProjectionBytes);
+    static_assert(kPrefillProjectionBytes + kPrefillOwnerBytes <= UBSizeBytes);
 
     constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> l1_free{0};
     constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> l1_ready{0};
@@ -95,6 +96,7 @@ __aicore__ inline void project_prefill_tiles(const Args& a, uint32_t first) {
     wait<PIPE_M, PIPE_MTE1, 2>(l0_free);
 }
 
+template <bool PackedOwner>
 __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void pool_prefill_tile_vf(
     __ubuf__ const Args* a, uint32_t row, uint32_t column, uint32_t start) {
     constexpr uint32_t rows = kProjectionRows / 2, cols = kProjectionCols, quads = cols / 4;
@@ -102,7 +104,6 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void pool_pref
     const auto gate = kv + rows * cols;
     const auto keys = reinterpret_cast<__ubuf__ const FourFloats*>(kv);
     const auto scores = reinterpret_cast<__ubuf__ const FourFloats*>(gate);
-    const auto pooled = reinterpret_cast<__gm__ FourFloats*>(a->scratch);
     const uint32_t thread = threadIdx.x;
     #pragma unroll
     for (uint32_t i = thread; i < (rows / 2) * quads; i += kEpilogueThreads) {
@@ -117,9 +118,22 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void pool_pref
             const float weight = expf(-fabsf(g0[j] - g1[j]));
             const float w0 = g0[j] >= g1[j] ? max_weight : weight;
             const float w1 = g0[j] >= g1[j] ? weight : max_weight;
-            x0[j] = __bfloat162float(__float2bfloat16_rn(fmaf(x1[j], w1, x0[j] * w0) * (1.f / (w0 + w1))));
+            x0[j] = fmaf(x1[j], w1, x0[j] * w0) * (1.f / (w0 + w1));
+            if constexpr (!PackedOwner)
+                x0[j] = __bfloat162float(__float2bfloat16_rn(x0[j]));
         }
-        pooled[(row / 2 + pair) * (kHeadDim / 4) + column / 4 + group] = x0;
+        const uint32_t q = (row / 2 + pair) * (kHeadDim / 4) + column / 4 + group;
+        if constexpr (PackedOwner) {
+            const uint64_t bits = pack_bf16_quad(x0);
+            if (pair % 4 == column / cols) {
+                const auto local = reinterpret_cast<__ubuf__ uint64_t*>(kPrefillProjectionBytes);
+                local[(pair / 4) * quads + group] = bits;
+            } else {
+                reinterpret_cast<__gm__ uint64_t*>(a->scratch)[q] = bits;
+            }
+        } else {
+            reinterpret_cast<__gm__ FourFloats*>(a->scratch)[q] = x0;
+        }
     }
 
     // Preserve the original FP32 projections for every retained token.
@@ -154,6 +168,26 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void finish_po
     }
 }
 
+// Each of the four column owners completes 16 entire output rows. One stripe
+// stays private until this VF retires; the other three arrive through GM.
+template <uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
+__simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void finish_owned_prefill_vf(
+    __ubuf__ const Args* a, uint32_t first_pair, uint32_t stripe) {
+    constexpr uint32_t stripes = kHeadDim / kProjectionCols;
+    constexpr uint32_t owned_rows = (kProjectionRows / 2) / 2 / stripes;
+    constexpr uint32_t quads = kProjectionCols / 4;
+    static_assert(stripes == 4 && quads == kWarpSize);
+    static_assert(owned_rows * quads * sizeof(uint64_t) == kPrefillOwnerBytes);
+    const auto local = reinterpret_cast<__ubuf__ const uint64_t*>(kPrefillProjectionBytes);
+    const auto remote = reinterpret_cast<__gm__ const uint64_t*>(a->scratch);
+    for (uint32_t i = threadIdx.x / kWarpSize; i < owned_rows; i += kWarpsPerVector) {
+        const uint32_t row = first_pair + i * stripes + stripe;
+        const auto values = reinterpret_cast<__gm__ const float*>(remote + row * (kHeadDim / 4));
+        process_prefill_row<1, RecordBytes, RotaryDim, Neox, true>(
+            a, row, values, nullptr, nullptr, local + i * quads, stripe);
+    }
+}
+
 template <uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
 __aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start) {
     if DG_IS_AIV { copy_prefill_args_to_ub(a); }
@@ -165,16 +199,29 @@ __aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start) {
             uint32_t tile_m, tile_n;
             swizzled_block(asc_get_block_idx(), 8, 4, 4, false, true, tile_m, tile_n);
             const auto args = reinterpret_cast<__ubuf__ const Args*>(0);
+            const uint32_t row = first + tile_m * kProjectionRows + sub * (kProjectionRows / 2);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            const bool packed = ((a.gamma | a.out | a.scratch) & 7u) == 0 && ((a.cache | a.page_stride) & 3u) == 0;
+#else
+            constexpr bool packed = false;
+#endif
             asc_sync_block_wait(PIPE_V, 0);
-            asc_vf_call<pool_prefill_tile_vf>(
-                cce::dim3(kEpilogueThreads), args, first + tile_m * kProjectionRows + sub * (kProjectionRows / 2),
-                tile_n * kProjectionCols, start);
+            if (packed)
+                asc_vf_call<pool_prefill_tile_vf<true>>(
+                    cce::dim3(kEpilogueThreads), args, row, tile_n * kProjectionCols, start);
+            else
+                asc_vf_call<pool_prefill_tile_vf<false>>(
+                    cce::dim3(kEpilogueThreads), args, row, tile_n * kProjectionCols, start);
             if (wave == 0) asc_sync_block_arrive(PIPE_V, 2);
             // RMSNorm reads all four 128-channel fragments for each output row.
             asc_sync_inter_arrive(PIPE_V, wave);
             asc_sync_inter_wait(PIPE_V, wave);
-            asc_vf_call<finish_pooled_vf<RecordBytes, RotaryDim, Neox>>(
-                cce::dim3(kEpilogueThreads), args, first, asc_get_block_idx() * 2 + sub);
+            if (packed)
+                asc_vf_call<finish_owned_prefill_vf<RecordBytes, RotaryDim, Neox>>(
+                    cce::dim3(kEpilogueThreads), args, row / 2, tile_n);
+            else
+                asc_vf_call<finish_pooled_vf<RecordBytes, RotaryDim, Neox>>(
+                    cce::dim3(kEpilogueThreads), args, first, asc_get_block_idx() * 2 + sub);
         }
     }
     if DG_IS_AIV { asc_sync_pipe(PIPE_ALL); }

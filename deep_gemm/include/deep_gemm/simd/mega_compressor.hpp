@@ -97,10 +97,11 @@ __simt_callee__ __aicore__ inline void write_quantized_quad(
 
 // Each lane owns four adjacent features, so one warp covers 128 columns per
 // stripe. Projection, BF16 output and cache payload use naturally aligned GM accesses.
-template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
+template <uint32_t Ratio, uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool PackedOwner = false>
 __simt_callee__ __aicore__ inline void process_prefill_row(
     __ubuf__ const Args* a, uint32_t row, __gm__ const float* current,
-    __gm__ const float* prev_kv, __gm__ const float* prev_gate) {
+    __gm__ const float* prev_kv, __gm__ const float* prev_gate,
+    __ubuf__ const uint64_t* owner_quads = nullptr, uint32_t owner_stripe = 0) {
     constexpr uint32_t columns_per_warp = kWarpSize * 4;
     constexpr uint32_t stripes = kHeadDim / columns_per_warp;
     const uint32_t lane = threadIdx.x % kWarpSize;
@@ -109,24 +110,31 @@ __simt_callee__ __aicore__ inline void process_prefill_row(
     #pragma unroll
     for (uint32_t i = 0; i < stripes; ++i) {
         const uint32_t q = i * kWarpSize + lane;
-        FourFloats x = reinterpret_cast<__gm__ const FourFloats*>(current)[q];
-        if constexpr (Ratio == 2) {
-            const FourFloats p = reinterpret_cast<__gm__ const FourFloats*>(prev_kv)[q];
-            const FourFloats g0 = reinterpret_cast<__gm__ const FourFloats*>(prev_gate)[q];
-            const FourFloats g1 = reinterpret_cast<__gm__ const FourFloats*>(current + kHeadDim)[q];
-            #pragma unroll
-            for (uint32_t j = 0; j < 4; ++j) {
-                // The maximal score has weight exp(0)=1; evaluate only the other exponential.
-                const float weight = expf(-fabsf(g0[j] - g1[j]));
-                const bool first_max = g0[j] >= g1[j];
-                const float peak = fmaxf(g0[j], g1[j]);
-                const float peak_weight = 1.f + (peak - peak);
-                const float w0 = first_max ? peak_weight : weight;
-                const float w1 = first_max ? weight : peak_weight;
-                x[j] = fmaf(x[j], w1, p[j] * w0) * (1.f / (w0 + w1));
+        if constexpr (PackedOwner) {
+            static_assert(Ratio == 1);
+            const auto remote = reinterpret_cast<__gm__ const uint64_t*>(current);
+            const uint64_t bits = i == owner_stripe ? owner_quads[lane] : remote[q];
+            values[i] = unpack_bf16_quad(bits);
+        } else {
+            FourFloats x = reinterpret_cast<__gm__ const FourFloats*>(current)[q];
+            if constexpr (Ratio == 2) {
+                const FourFloats p = reinterpret_cast<__gm__ const FourFloats*>(prev_kv)[q];
+                const FourFloats g0 = reinterpret_cast<__gm__ const FourFloats*>(prev_gate)[q];
+                const FourFloats g1 = reinterpret_cast<__gm__ const FourFloats*>(current + kHeadDim)[q];
+                #pragma unroll
+                for (uint32_t j = 0; j < 4; ++j) {
+                    // The maximal score has weight exp(0)=1; evaluate only the other exponential.
+                    const float weight = expf(-fabsf(g0[j] - g1[j]));
+                    const bool first_max = g0[j] >= g1[j];
+                    const float peak = fmaxf(g0[j], g1[j]);
+                    const float peak_weight = 1.f + (peak - peak);
+                    const float w0 = first_max ? peak_weight : weight;
+                    const float w1 = first_max ? weight : peak_weight;
+                    x[j] = fmaf(x[j], w1, p[j] * w0) * (1.f / (w0 + w1));
+                }
             }
+            values[i] = unpack_bf16_quad(pack_bf16_quad(x));
         }
-        values[i] = unpack_bf16_quad(pack_bf16_quad(x));
         #pragma unroll
         for (uint32_t j = 0; j < 4; ++j)
             sum = fmaf(values[i][j], values[i][j], sum);

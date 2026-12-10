@@ -4,6 +4,10 @@
 
 namespace deep_gemm::mega_compressor {
 
+// Dynamic UB reserved by the host and addressed by the exact 4K prefill path.
+inline constexpr uint32_t kPrefillProjectionBytes = 131328;
+inline constexpr uint32_t kPrefillOwnerBytes = 16 * 128 * sizeof(uint16_t);
+
 // Identical POD ABI for the PyTorch extension, Cube and Vector cores.
 struct Args {
     uintptr_t x, wkv, wgate, scratch, gamma, state;

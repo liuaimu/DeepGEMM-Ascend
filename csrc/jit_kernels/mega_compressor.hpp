@@ -22,7 +22,11 @@ static void __instantiate() {{
     auto kernel = jit->compile("mega_compressor", code, flags);
     // The 4K prefill kernel places two 128x128 FP32 projection tiles after its argument record.
     const bool pooled_prefill = hidden == 5120 && args.tokens == 4096 && args.batch == 1 && cores == 32;
-    const int ubuf_bytes = pooled_prefill ? 131328 : 256;
+    int ubuf_bytes = pooled_prefill ? kPrefillProjectionBytes : 256;
+    if (pooled_prefill && ratio == 2 && args.cu_out && args.state && args.wgate && args.out_rows == 2048 &&
+        ((args.gamma | args.out | args.scratch) & 7u) == 0 && ((args.cache | args.page_stride) & 3u) == 0 &&
+        runtime->get_npu_arch() == 3510)
+        ubuf_bytes += kPrefillOwnerBytes;
     launch_replicated(kernel, {.stream = stream, .num_blocks = cores, .num_ubuf_bytes = ubuf_bytes}, args);
 }
 
