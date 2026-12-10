@@ -186,6 +186,7 @@ from .locality_domain import (
 )
 
 # TileLang kernel implementations
+from .index_prolog_k import index_prolog_k
 from .tilelang_ops import tf32_hc_prenorm_gemm
 
 _C.init(__version__, get_library_root_path())

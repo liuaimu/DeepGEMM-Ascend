@@ -56,6 +56,32 @@ Please refer to [DeepGEMM's interfaces](https://github.com/deepseek-ai/DeepGEMM#
 > [!NOTE]
 > The scaling factor format on Ascend differs from NVIDIA's: each pair of UE8M0 scaling factors along the K dimension is packed into an `int16`, and the packed values are stored in MN-major order for optimal hardware efficiency.
 
+For a DeepInfer compressed KV latent, `index_prolog_k` fuses BF16 K projection, RMSNorm,
+tail RoPE, group-32 MXFP4 quantization and a physical slot write into one Ascend kernel.
+Pass the model's compressed positions and store slots. The uint8 cache has shape
+`[pages, block_size, 1, 68]`, with a value section followed by a scale section in each page.
+
+```python
+deep_gemm.index_prolog_k(
+    pre_rope_kv, k_proj.weight, k_norm.weight, positions_c, cos_sin_cache,
+    slot_mapping_store_ca, index_k_cache, eps=k_norm.variance_epsilon, is_neox=is_neox_style,
+)
+```
+
+On Ascend, with this DeepGEMM build and DeepInfer installed in the same environment, run
+
+```bash
+python tests/bench_index_prolog_k.py --tokens 1 16 96 1536 4096 --output index-k-timing.json
+```
+
+The benchmark verifies the full cache backing against the original DeepInfer path before timing.
+It reports device microseconds for projection, RMSNorm, RoPE, FP4 quantization, cache store,
+the entire five-stage chain, the original two-stage DeepInfer path and the fused kernel.
+Each timing is the median of 11 rounds of 16 calls captured in an NPU graph.
+All paths reuse the same input and cache addresses. The separate store uses precomputed scatter
+addresses. The benchmark exits with status 1 if any selected shape falls below 2× versus the
+measured five-stage chain. The JSON also reports speedup versus the original model path.
+
 Dense BF16, FP8, FP4 and mixed FP8×FP4 GEMMs accept `c` with shape `[M, N]` or `[1, N]`
 and the same dtype as `d`. Full C uses atomic add. A contiguous `[1, N]` bias is loaded
 and added in the AIV epilogue before the output cast.
