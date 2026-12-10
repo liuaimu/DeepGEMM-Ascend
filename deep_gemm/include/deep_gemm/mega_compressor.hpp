@@ -205,6 +205,31 @@ __global__ __mix__(1, 2) void mega_compressor_impl(Args) {
             return;
         }
     }
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // A six-token request fits wholly inside one 48-row wave. Its Vector
+    // owners can consume the first eight requests while Cube projects the last eight.
+    if constexpr (Hidden == 5120 && Cores == 32 && Ratio == 2) {
+        if (a.tokens == 96 && a.batch == 16 && !a.cu && !a.cu_out && a.wgate && a.state) {
+            if DG_IS_AIC {
+                constexpr PipeEvent<PIPE_FIX, PIPE_M> accumulator_free{0};
+                #pragma unroll
+                for (uint32_t wave = 0; wave < 2; ++wave) {
+                    if (wave) wait(accumulator_free);
+                    project<Hidden, Cores, 48, 32, 256, 1024>(a, wave * 48, (wave + 1) * 48);
+                    if (!wave) notify(accumulator_free);
+                    // All 32 column fragments must be visible to every row owner.
+                    asc_sync_inter_arrive(PIPE_FIX, wave);
+                    asc_sync_inter_wait(PIPE_FIX, wave);
+                    set_intra_block(PIPE_FIX, 0, wave);
+                    set_intra_block(PIPE_FIX, 1, wave);
+                }
+            } else {
+                run_decode_groups<RecordBytes, RotaryDim, Neox, true>(a, 3, asc_get_sub_block_id());
+            }
+            return;
+        }
+    }
+#endif
     if DG_IS_AIC {
         if constexpr (Hidden == 5120) {
             // Two 48-row tiles and sixteen 64-column tiles fill a 32-Cube wave.

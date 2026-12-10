@@ -63,7 +63,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kEpilogueThreads) inline void decode_gr
     }
 }
 
-template <uint32_t RecordBytes, uint32_t RotaryDim, bool Neox>
+template <uint32_t RecordBytes, uint32_t RotaryDim, bool Neox, bool TwoWaves = false>
 __aicore__ inline void run_decode_groups(const Args& a, uint32_t groups, uint32_t sub) {
     const uint32_t vector = 2 * asc_get_block_idx() + sub;
     const uint32_t request = vector / groups;
@@ -90,6 +90,9 @@ __aicore__ inline void run_decode_groups(const Args& a, uint32_t groups, uint32_
     // All paired Vector cores consume the original signal, even idle ones.
     // Only argument and scheduler metadata may be touched before this acquire.
     wait_intra_block(PIPE_MTE2, sub, 0);
+    if constexpr (TwoWaves) {
+        if (request >= 8) wait_intra_block(PIPE_MTE2, sub, 1);
+    }
     if (live) {
         constexpr PipeEvent<PIPE_MTE2, PIPE_V> projected{0};
         notify(projected);
@@ -98,6 +101,11 @@ __aicore__ inline void run_decode_groups(const Args& a, uint32_t groups, uint32_
             cce::dim3(kEpilogueThreads), reinterpret_cast<__ubuf__ const Args*>(0),
             reinterpret_cast<__ubuf__ const DecodeGroupPlan*>(kDecodeGroupPlanOffset));
         asc_sync_pipe(PIPE_ALL);
+    }
+    if constexpr (TwoWaves) {
+        // Early owners may retire their VF before wave one is published.
+        // Late and idle receivers consumed its notification above.
+        if (request < 8) wait_intra_block(PIPE_MTE2, sub, 1);
     }
 }
 
