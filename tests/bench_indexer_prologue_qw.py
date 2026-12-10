@@ -224,6 +224,13 @@ def main():
             row = dict(**info, metric='Task Duration(us)', **result)
             (root / 'durations.json').write_text(json.dumps(row, indent=2))
             print(f'T={t} {path} kernels/call={result["kernels_per_call"]} median={result["median_us"]} us', flush=True)
+            if path == 'small':
+                for kernel in result['kernels']:
+                    op = kernel['op']
+                    if 'bf16_gemm_impl' in op:
+                        op = 'DeepGEMM bf16_gemm_impl'
+                    print(f'  {kernel["index"] + 1}. {op} ({kernel["task_type"]}) '
+                          f'median={kernel["median_us"]:.3f} us')
             summary.append(row)
     (args.out / 'durations.json').write_text(json.dumps(summary, indent=2))
     with (args.out / 'durations.csv').open('w', newline='') as f:
