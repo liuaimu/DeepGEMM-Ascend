@@ -42,14 +42,15 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
 
     // Instantiate, compile and launch the fused kernel
     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
-    const auto code = std::format(R"(
+    const bool prefetch_o_raw = m <= 96 && runtime->get_npu_arch() == 3510;
+    const auto code = std::format(R"({}
 #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
 
 using namespace deep_gemm::experimental;
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&v41f_wv_o_proj_kernel<{}, {}>);
 }}
-)", block_m, m <= block_m);
+)", prefetch_o_raw ? "#define DG_WV_O_PROJ_PREFETCH_O_RAW" : "", block_m, m <= block_m);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("v41f_wv_o_proj", code);
         return;
