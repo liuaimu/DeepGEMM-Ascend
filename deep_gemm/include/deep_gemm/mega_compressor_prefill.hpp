@@ -84,10 +84,24 @@ __aicore__ inline void project_prefill_tiles(const Args& a, uint32_t first) {
             }
             if (panel + 1 == panels) {
                 // Both Vectors must finish reading wave zero before reusing their UB.
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+                if (first && part == 0) {
+                    wait_intra_block(PIPE_FIX, 0, 2);
+                    wait_intra_block(PIPE_FIX, 1, 2);
+                }
+#else
                 if (first && part == 0) asc_sync_block_wait(PIPE_FIX, 2);
+#endif
                 copy_l0c_to_ub(output[part], l0c[part], kProjectionRows, kProjectionCols,
                                asc_dual_dst_mode::DUAL_DST_SPLIT_M);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+                if (part == 1) {
+                    set_intra_block(PIPE_FIX, 0, 0);
+                    set_intra_block(PIPE_FIX, 1, 0);
+                }
+#else
                 if (part == 1) asc_sync_block_arrive(PIPE_FIX, 0);
+#endif
             }
         }
         notify(l1_free, slot);
@@ -205,16 +219,24 @@ __aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start) {
 #else
             constexpr bool packed = false;
 #endif
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            wait_intra_block(PIPE_V, sub, 0);
+#else
             asc_sync_block_wait(PIPE_V, 0);
+#endif
             if (packed)
                 asc_vf_call<pool_prefill_tile_vf<true>>(
                     cce::dim3(kEpilogueThreads), args, row, tile_n * kProjectionCols, start);
             else
                 asc_vf_call<pool_prefill_tile_vf<false>>(
                     cce::dim3(kEpilogueThreads), args, row, tile_n * kProjectionCols, start);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+            if (wave == 0) set_intra_block(PIPE_V, sub, 2);
+#else
             if (wave == 0) asc_sync_block_arrive(PIPE_V, 2);
+#endif
             // RMSNorm reads all four 128-channel fragments for each output row.
-            // Mode 0 and mode 2 waits share the receiver's flag counter bank.
+            // Keep the publication counters independent of the two-wave tile handshake.
             // Keep the cross-AIV publications disjoint from paired ready 0 / release 2.
             const uint32_t published = 4 + wave;
             asc_sync_inter_arrive(PIPE_V, published);
