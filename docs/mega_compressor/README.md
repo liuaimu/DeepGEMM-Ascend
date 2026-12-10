@@ -87,3 +87,5 @@ eager 测量普通 Python API 从调用到 NPU 完成的一次延迟。Graph 使
 原始配对样本见 [eager](../../benchmarks/mega_compressor_950dt_eager.csv)、[短图](../../benchmarks/mega_compressor_950dt_graph4.csv)和[长图](../../benchmarks/mega_compressor_950dt_graph32.csv)。
 
 初版融合、DSL、优化融合及拆分链逐 kernel 的同板计时见[算子耗时明细](timings.md)。DeepInfer 的整模 profiling 已按 Decode 和 Prefill 提取了共享投影、两段压缩以及主 KV 尾段的耗时，见[现场调用与设备明细](timings.md#deepinfer-整模-profiling)。独立小算子基准尚未运行。
+
+96-token Decode 的全核指令重叠、4K 分片验证和对照版本见 [Cube 与 Vector 时间线](cv_overlap.md)。
