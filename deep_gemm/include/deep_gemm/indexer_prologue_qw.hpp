@@ -105,21 +105,24 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
     set_intra_block(PIPE_FIX, 1, slot);
 }
 
-// Each Q projection covers two adjacent 128-channel heads. The pair shares the
-// activation tile and one FIX-to-UB transfer. Two 640-channel weight windows and
-// their paired E8M0 scales fit in L1 alongside all 1280 activation channels.
+// Q heads in a group share the activation and its scales in L1. The short
+// Ascend 950 schedule sends each 128-channel head to the Vector as it finishes.
+// Larger groups project adjacent heads together and send each pair with one FIX.
 template <uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
                                              uint32_t tokens, uint32_t& sequence) {
-    constexpr uint32_t kM = 128, kN = 256, kK = 1280, kMadK = 128;
+    constexpr uint32_t kM = 128, kK = 1280;
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
-    // Start the short, two-head projection after its first 64 KiB weight window.
-    constexpr uint32_t kWindow = kGroupHeads == 2 ? 256 : 640;
+    // Publish each of the short core's two heads to the AIVs as soon as it is complete.
+    constexpr bool kEarlyHead = kGroupHeads == 2;
+    constexpr uint32_t kWindow = kEarlyHead ? 256 : 640;
 #else
+    constexpr bool kEarlyHead = false;
     constexpr uint32_t kWindow = 640;
 #endif
+    constexpr uint32_t kN = kEarlyHead ? 128 : 256, kMadK = kEarlyHead ? 256 : 128;
     constexpr uint32_t kHeadsPerProjection = kN / 128;
     constexpr uint32_t kGroups = 32 / kGroupHeads, kWindows = kK / kWindow;
     constexpr uint32_t kMaxRowsPerAiv = kM / 2;
@@ -168,7 +171,9 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                     prefetch(p + 1);
                 wait(l1_ready, slot);
                 for (uint32_t inner = 0; inner < kWindow; inner += kMadK) {
-                    const uint32_t k = k0 + inner, l0 = (k / kMadK) & 1;
+                    const uint32_t k = k0 + inner;
+                    // Five MADs per short head: keep alternating L0 slots across the head boundary.
+                    const uint32_t l0 = ((kEarlyHead ? p * kWindow + inner : k) / kMadK) & 1;
                     const auto a = a0[l0].as_mad_aligned(issued_m, kMadK);
                     wait(l0_free, l0);
                     copy_l1_to_l0a(a, a1, 0, k);
