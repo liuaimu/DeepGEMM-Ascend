@@ -171,8 +171,11 @@ __aicore__ inline void run_pooled_prefill(const Args& a, uint32_t start) {
                 tile_n * kProjectionCols, start);
             if (wave == 0) asc_sync_block_arrive(PIPE_V, 2);
             // RMSNorm reads all four 128-channel fragments for each output row.
-            asc_sync_inter_arrive(PIPE_V, wave);
-            asc_sync_inter_wait(PIPE_V, wave);
+            // Mode 0 and mode 2 waits share the receiver's flag counter bank.
+            // Keep the cross-AIV publications disjoint from paired ready 0 / release 2.
+            const uint32_t published = 4 + wave;
+            asc_sync_inter_arrive(PIPE_V, published);
+            asc_sync_inter_wait(PIPE_V, published);
             asc_vf_call<finish_pooled_vf<RecordBytes, RotaryDim, Neox>>(
                 cce::dim3(kEpilogueThreads), args, first, asc_get_block_idx() * 2 + sub);
         }
