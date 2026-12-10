@@ -1,4 +1,4 @@
-"""Capture one IPQW workload per profiler session and report msprof Task Duration(us)."""
+"""Report DeepInfer indexer device tasks or benchmark the standalone Q/W operators with msprof."""
 import argparse
 import csv
 from decimal import Decimal
@@ -10,8 +10,8 @@ import subprocess
 import sys
 
 
-class SmallOps:
-    """Per-stage operations with identical logical weights and FP32 projections."""
+class DslSmallOps:
+    """Standalone decomposition of the CANNBot DSL contract."""
 
     def __init__(self, args, scale, w_backend):
         import torch
@@ -132,7 +132,7 @@ def read_samples(root, path, repeats):
                 rows.append((start, label, duration, row['Op Name']))
     rows.sort(key=lambda r: r[0])
     width, remainder = divmod(len(rows), repeats)
-    if remainder or (width < 4 if path == 'small' else width != 1):
+    if remainder or (width < 4 if path in ('small', 'dsl-small') else width != 1):
         raise ValueError(f'{path}: {len(rows)} task rows cannot represent {repeats} complete calls')
     batches = [rows[i:i + width] for i in range(0, len(rows), width)]
     signature = [r[1] for r in batches[0]]
@@ -165,8 +165,8 @@ def capture(args, t, path, root):
     inputs = make_inputs(t)
     want = golden(inputs, scale)
     tensors = to_device(inputs)
-    if path == 'small':
-        call = SmallOps(tensors, scale, args.small_w)
+    if path == 'dsl-small':
+        call = DslSmallOps(tensors, scale, args.small_w)
     else:
         if path == 'dsl':
             if args.dsl_path:
@@ -194,7 +194,10 @@ def capture(args, t, path, root):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--paths', choices=('small', 'dsl', 'native'), nargs='+', default=['small', 'dsl', 'native'])
+    p.add_argument('--paths', choices=('small', 'dsl-small', 'dsl', 'native'), nargs='+',
+                   help='small reads DeepInfer model tasks; dsl-small runs the standalone DSL decomposition')
+    p.add_argument('--deepinfer-profile-root', type=Path,
+                   help='directory containing prefill_csv/ and/or decode_csv/ from DeepInfer msprof')
     p.add_argument('--t', nargs='+', type=int, default=[96, 4096])
     p.add_argument('--device', type=int, default=0)
     p.add_argument('--dsl-path', type=Path)
@@ -204,16 +207,39 @@ def main():
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--summarize-only', action='store_true', help='read existing per-path raw captures')
     args = p.parse_args()
+    archived_small = args.summarize_only and all(
+        (args.out / f't{t}-small' / 'capture.json').is_file() for t in args.t)
+    if args.paths is None:
+        args.paths = ['dsl', 'native']
+        if args.deepinfer_profile_root or archived_small:
+            args.paths.insert(0, 'small')
     if not 9 <= args.repeats <= 21 or args.warmup < 1 or min(args.t) < 1 or max(args.t) > 262144:
         p.error('require 9 to 21 repeats, positive warmup and T in [1,262144]')
     if len(set(args.t)) != len(args.t) or len(set(args.paths)) != len(args.paths):
         p.error('choose each shape and path once')
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
+    if 'small' in args.paths:
+        if args.deepinfer_profile_root is None:
+            if archived_small:
+                if 'dsl-small' in args.paths:
+                    p.error('choose dsl-small once to read the historical standalone captures')
+                print('Reading historical small captures as dsl-small (CANNBot DSL decomposition).')
+                args.paths[args.paths.index('small')] = 'dsl-small'
+            else:
+                p.error('small requires --deepinfer-profile-root; use dsl-small for the standalone DSL decomposition')
+        else:
+            from deepinfer_indexer_profile import report_model_profiles
+            report_model_profiles(args.deepinfer_profile_root, args.t, args.out)
+            args.paths.remove('small')
+            if not args.paths:
+                return
     summary = []
     for t in args.t:
         for path in args.paths:
             root = args.out / f't{t}-{path}'
+            if args.summarize_only and path == 'dsl-small' and not root.exists():
+                root = args.out / f't{t}-small'
             if not args.summarize_only:
                 root.mkdir()
                 zeros = capture(args, t, path, root)
@@ -221,10 +247,10 @@ def main():
                     warmup=args.warmup, seed=t + 714, signed_zero_nibbles=zeros, small_w=args.small_w)))
             info = json.loads((root / 'capture.json').read_text())
             result = read_samples(root, path, info['repeats'])
-            row = dict(**info, metric='Task Duration(us)', **result)
+            row = dict(info, path=path, metric='Task Duration(us)', **result)
             (root / 'durations.json').write_text(json.dumps(row, indent=2))
             print(f'T={t} {path} kernels/call={result["kernels_per_call"]} median={result["median_us"]} us', flush=True)
-            if path == 'small':
+            if path == 'dsl-small':
                 for kernel in result['kernels']:
                     op = kernel['op']
                     if 'bf16_gemm_impl' in op:

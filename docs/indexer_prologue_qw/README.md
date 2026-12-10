@@ -61,15 +61,24 @@ The minimum-normal regression uses a single nonzero FP8 input channel and two E8
 
 ## Performance measurement
 
+To report the actual DeepInfer small operators, pass the model profile directory containing `prefill_csv/` and `decode_csv/`. Each contains the msprof exports `operator_details.csv` and `kernel_details.csv`. This reads the V4.1 Flash index layers with the joint 36864-column Q-B projection. It writes separate medians for standalone W32 and shared W1056 layers and records each contributing device task in `deepinfer-small-tasks.csv`.
+
+```sh
+python tests/bench_indexer_prologue_qw.py --paths small \
+    --deepinfer-profile-root /path/to/DeepInfer-profile --t 96 4096 --out ipqw-model
+```
+
+DeepInfer produces BF16 Q projection intermediates and BF16 index weights. The joint projection also produces the main attention Q. Its device duration cannot be charged in full to the indexer or used as the numerator of an isolated indexer speedup. See the [model measurements](仿真与优化.md).
+
 Run the benchmark with an installed copy of the original CANNBot-DSL on the same NPU. Set `--dsl-path` to the reference checkout's `samples/attention` directory. The priority workloads are T=96 (decode) and T=4096 (prefill).
 
 ```sh
 python tests/bench_indexer_prologue_qw.py \
-    --paths small dsl native --dsl-path /path/to/cannbot-dsl/samples/attention \
+    --paths dsl-small dsl native --dsl-path /path/to/cannbot-dsl/samples/attention \
     --t 96 4096 --repeats 15 --out ipqw-msprof
 ```
 
-All paths receive the same reproducibly generated logical inputs. The standalone path uses vendor MXFP8 GEMM, interleaved rotation and dynamic MXFP4 quantization followed by a BF16-to-FP32 GEMM for W. It prepares a static ND copy of the W weights if the standalone GEMM needs that layout. The native and DSL kernels receive the original NZ weights. JIT compilation, static weight conversion, CPU verification and warmup precede the collection.
+These three standalone paths receive the same reproducibly generated logical inputs. The `dsl-small` path uses vendor MXFP8 GEMM, interleaved rotation and dynamic MXFP4 quantization followed by a BF16-to-FP32 GEMM for W. It prepares a static ND copy of the W weights if the standalone GEMM needs that layout. The native and DSL kernels receive the original NZ weights. JIT compilation, static weight conversion, CPU verification and warmup precede the collection.
 
 For each token count, the script requires byte-exact native Q, byte-exact scales on all paths and the DSL reference's FP32 W tolerances. The standalone and DSL Q comparisons permit the two numerically identical E2M1 zero encodings in individual nibbles and record the count.
 
