@@ -54,11 +54,11 @@ main{max-width:1240px;margin:auto;background:white;padding:clamp(20px,4vw,60px)}
 </tr>
 <tr><th scope="row">MegaMHC + MegaGate</th>
 <td><strong>18.976 → 15.045</strong>（40 对现场任务）</td>
-<td><strong>210.751 → 235.665</strong>（20 对现场任务）</td>
-<td>H=5120、384 个专家、top‑6；独立基准与现场的输出和路由配置有差异</td>
+<td><strong>210.751 → 207.199</strong>（20 对现场任务）；同输入串联 <strong>209.473</strong></td>
+<td>4K 复测对齐现场的输出与路由内核特化，采用合成输入</td>
 </tr>
 </tbody></table></div>
-<p><strong>结果判断。</strong> IndexPrologK 在四组形状上均低于现场两任务合计。MegaMHC + MegaGate 在同输入基准中，Decode 和 Prefill 均约快 1.13×；其中 Prefill 融合值高于模型现场串联值 24.914 µs。各算子的现场基线存在共享任务，尤其是 Q/W 和 compressor 共用 W1056 投影，不能将各行节省量相加推算整模加速。</p>
+<p><strong>结果判断。</strong> IndexPrologK 在四组形状上均低于现场两任务合计。MegaMHC + MegaGate 的同输入独立加速在 Decode 为 1.126×，在对齐现场配置的 Prefill 4096 复测中为 1.011×。后者三次独立进程的 24 个配对批次均有小幅收益。Q/W 和 compressor 共用 W1056 投影；整模收益需在接入后实测。</p>
 </section>
 <section aria-labelledby="section-2"><h2 id="section-2">IndexerPrologueQw 与 IndexPrologK</h2>
 <p><strong>Q/W。</strong> 同一次 index 层调用先加总各任务的 <code>Duration(us)</code>，再跨调用取中位数。W32 直接产生 index 权重，W1056 同时计算 1024 个 KV 通道和 32 个 index 权重。联合 Q-B 投影还产生主 Q 的 32768 列。融合核保留 FP32 投影至 RoPE、返回 FP32 W，模型路径的中间 Q 和 index W 为 BF16。<a href="indexer_prologue_qw/仿真与优化.md">逐项实测与口径</a> · <a href="../benchmarks/indexer_prologue_qw_sim_950dt_op_summary.zip">原始融合采集</a></p>
@@ -358,13 +358,71 @@ main{max-width:1240px;margin:auto;background:white;padding:clamp(20px,4vw,60px)}
 <td class="num">155.271</td>
 <td class="num">55.939</td>
 <td class="num">210.751</td>
-<td class="num">266.623</td>
-<td class="num">235.665</td>
-<td class="num">1.131×</td>
-<td class="num">0.894×</td>
+<td class="num">209.473</td>
+<td class="num">207.199</td>
+<td class="num">1.011×</td>
+<td class="num">1.017×</td>
 </tr>
 </tbody></table></div>
-<p>独立采集使用物理 6 号卡、H=5120、384 专家、top‑6、BF16 输出及测试路由参数。按 <code>bench_msprof</code> 的设备 duration 先取每个采集批次的均值，再对批次取中位数；串联按同一批次的 mHC 和 Gate 配对相加。T=96 每路 4 批、每批 25 次，T=4096 每路 2 批、每批 17 次。现场 mHC 输出特化和 Gate 的路由映射配置与该基准有差异。4K 的受控对照证明该基准内融合有效；模型接入后的耗时仍待同配置采集。<a href="../benchmarks/deepinfer_fusion_report_evidence.zip">板端原始采样与来源</a></p>
+<p>Decode 使用物理 6 号卡的独立 BF16 基准，每路 4 批、每批 25 次。此前同卡 4K 基准只输出 BF16，串联 266.623 µs、融合 235.665 µs，每路 2 批、每批 17 次。此前记录是每批设备均值的中位数，现场还要求 FP8 和行优先尺度输出。板卡、输入设置和统计口径均有变化，两个实验之间的耗时差不能单独归因于输出格式。<a href="../benchmarks/deepinfer_fusion_report_evidence.zip">历史板端采样</a></p>
+<p><strong>Prefill 4096 专项复测。</strong> 在 <code>a5_16_200</code> 物理 5 号卡上，以同一份输入、权重和预分配输出分别执行四条路径：只跑 mHC、只跑路由 Gate、前后连续调用、调用融合核。Gate 单测读取事先算好的 BF16 激活。串联每次按同一调用的两个设备任务配对求和，排除核间空隙。单位为 µs。<a href="../tests/bench_mega_mhc_gate_prefill.py">专项基准脚本</a> · <a href="../benchmarks/mega_mhc_gate_prefill4096_950dt_msprof.zip">三轮原始 op_summary 和逐调用记录</a></p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaMHC + MegaGate"><table><thead><tr>
+<th scope="col">4K 测量配置</th>
+<th scope="col">单测 mHC</th>
+<th scope="col">单测 Gate</th>
+<th scope="col">串联中 mHC</th>
+<th scope="col">串联中 Gate</th>
+<th scope="col">同次串联合计</th>
+<th scope="col">融合核</th>
+<th scope="col">同输入加速</th>
+</tr></thead><tbody>
+<tr><th scope="row">对齐现场特化，BF16 + FP8 + 行优先尺度、物理专家映射</th>
+<td class="num">150.167</td>
+<td class="num">52.852</td>
+<td class="num">152.312</td>
+<td class="num">57.250</td>
+<td class="num"><strong>209.473</strong></td>
+<td class="num"><strong>207.199</strong></td>
+<td class="num"><strong>1.011×</strong></td>
+</tr>
+<tr><th scope="row">同板 BF16 对照，沿用早期路由配置</th>
+<td class="num">139.900</td>
+<td class="num">54.891</td>
+<td class="num">141.520</td>
+<td class="num">56.538</td>
+<td class="num">197.991</td>
+<td class="num">196.555</td>
+<td class="num">1.007×</td>
+</tr>
+</tbody></table></div>
+<div class="table-wrap" tabindex="0" role="region" aria-label="MegaMHC + MegaGate"><table><thead><tr>
+<th scope="col">对齐现场配置的独立进程</th>
+<th scope="col">串联中位数</th>
+<th scope="col">融合中位数</th>
+<th scope="col">串联 / 融合</th>
+<th scope="col">融合更快的配对批次</th>
+</tr></thead><tbody>
+<tr><th scope="row">第 1 次</th>
+<td class="num">209.380</td>
+<td class="num">206.899</td>
+<td class="num">1.012×</td>
+<td class="num">8 / 8</td>
+</tr>
+<tr><th scope="row">第 2 次</th>
+<td class="num">210.044</td>
+<td class="num">207.323</td>
+<td class="num">1.013×</td>
+<td class="num">8 / 8</td>
+</tr>
+<tr><th scope="row">第 3 次</th>
+<td class="num">209.473</td>
+<td class="num">207.199</td>
+<td class="num">1.011×</td>
+<td class="num">8 / 8</td>
+</tr>
+</tbody></table></div>
+<p>每个新进程先做 5 次串联和融合预热，再跑 8 个平衡顺序的批次，每种配置、每条路径每批执行 12 次。表中先取每个进程 96 次调用的中位数，再取 3 个进程的中位数。对齐现场配置后，融合较同输入串联少 <strong>2.275 µs（1.09%）</strong>。DeepInfer 的 20 对现场串联中位数为 <strong>210.751 µs</strong>，比本次独立融合高 <strong>3.552 µs</strong>；这是跨采集对照，模型接入后的整段收益仍需实测。</p>
+<p>H=5120，384 个逻辑专家，top‑6。分别核对了现场 mHC 的 11 个特化参数和 Gate 的完整内核符号。两条路径共用合成数据，物理映射表形状为 384×33，前 32 个逻辑专家各有一个副本，图像掩码隔行置位，随机路由标志张量全为假。原工作簿未保存模型权重、实际路由表和掩码内容。融合与串联的 mHC 输出、FP8 载荷、尺度及专家 ID 逐位一致，路由权重最大绝对差为 0。逐笔核验了 2,880 条目标设备任务的 <code>Task Duration(us)</code>、发射顺序和原始文件哈希。导出器提示 ACL 与 NPU 事件关联缺失；这里的核验直接使用设备记录。</p>
 </section>
 <section aria-labelledby="section-6"><h2 id="section-6">数据与复核</h2>
 <p>远程源工作簿已与归档核对 SHA-256。现场合计均按每次调用内求和后取中位数；分别对各小算子取中位数再相加可能得到不同结果。Index-K 的原有汇总中另有含间隙的链路跨度，MegaCompressor 的原有文档中另有图回放 event 耗时，本报告统一采用设备任务 duration。所有“现场合计 / 独立融合”仅表示两组采集的耗时比。整模收益需要在相同输入、路由、KV 状态和输出配置下接入后复采。</p>
