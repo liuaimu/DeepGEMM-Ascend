@@ -108,7 +108,7 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
 // Each Q projection covers two adjacent 128-channel heads. The pair shares the
 // activation tile and one FIX-to-UB transfer. Two 640-channel weight windows and
 // their paired E8M0 scales fit in L1 alongside all 1280 activation channels.
-template <uint32_t kGroupHeads>
+template <uint32_t kGroupHeads, uint32_t kStoreHeads = kGroupHeads>
 __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ float8_e4m3_t* wqb,
                                              __gm__ int16_t* qr_sf, __gm__ int16_t* wqb_sf, __gm__ float* sn,
                                              __gm__ float* cs, __gm__ uint8_t* q, __gm__ uint8_t* qsf,
@@ -125,7 +125,8 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
     constexpr uint32_t kMaxRowsPerAiv = kM / 2;
     constexpr uint32_t kScoreSlotBytes = kMaxRowsPerAiv * kN * sizeof(float);
     static_assert(2 * kScoreSlotBytes <= kSinOffset);
-    static_assert(kGroupHeads % kHeadsPerProjection == 0 && 32 % kGroupHeads == 0);
+    static_assert(kStoreHeads % kHeadsPerProjection == 0 && kGroupHeads % kStoreHeads == 0 &&
+                  32 % kGroupHeads == 0);
     const uint32_t tiles = ceil_div(tokens, kM);
     for (uint32_t task = block_idx; task < tiles * kGroups; task += get_block_num()) {
         const uint32_t row = task % tiles * kM, head = task / tiles * kGroupHeads;
@@ -206,10 +207,10 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
             const uint32_t sub = asc_get_sub_block_id(), half = rows <= 32 ? 32 : issued_m / 2;
             const uint32_t valid = rows > sub * half ? min(half, rows - sub * half) : 0;
             const uint64_t first = row + sub * half;
-            constexpr uint32_t scale_pitch = aligned(kGroupHeads * 4u, 32u);
+            constexpr uint32_t scale_pitch = aligned(kStoreHeads * 4u, 32u);
             constexpr ub_ptr<float> sine(64, 64, kSinOffset), cosine(64, 64, kCosOffset);
             // Gather all packed Q and scale records of this group before their two GM stores.
-            constexpr ub_ptr<uint8_t> packed(kMaxRowsPerAiv, kGroupHeads * 64, kPackedOffset);
+            constexpr ub_ptr<uint8_t> packed(kMaxRowsPerAiv, kStoreHeads * 64, kPackedOffset);
             constexpr ub_ptr<uint8_t> scale(kMaxRowsPerAiv, scale_pitch, packed.offset(1));
             static_assert(scale.offset(1) <= UBSizeBytes - 8 * 1024);
             if (valid) {
@@ -218,28 +219,31 @@ __aicore__ inline void project_q_head_groups(__gm__ float8_e4m3_t* qr, __gm__ fl
                 asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
                 asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
             }
-            for (uint32_t h = 0; h < kGroupHeads; h += kHeadsPerProjection) {
-                const uint32_t out = sequence & 1;
-                wait_intra_block(PIPE_V, sub, out);
-                if (valid) {
-                    auto* scores = reinterpret_cast<__ubuf__ float*>(out * kScoreSlotBytes);
+            // One row tile can keep its RoPE tables while retiring two independent 16-head bands.
+            for (uint32_t band = 0; band < kGroupHeads; band += kStoreHeads) {
+                for (uint32_t h = 0; h < kStoreHeads; h += kHeadsPerProjection) {
+                    const uint32_t out = sequence & 1;
+                    wait_intra_block(PIPE_V, sub, out);
+                    if (valid) {
+                        auto* scores = reinterpret_cast<__ubuf__ float*>(out * kScoreSlotBytes);
 #pragma unroll
-                    for (uint32_t i = 0; i < kHeadsPerProjection; ++i) {
-                        vf_finish_q<kGroupHeads>(scores + i * 128, sine.ptr(), cosine.ptr(),
-                                                 packed.ptr() + (h + i) * 64, scale.ptr() + (h + i) * 4, valid, kN);
+                        for (uint32_t i = 0; i < kHeadsPerProjection; ++i) {
+                            vf_finish_q<kStoreHeads>(scores + i * 128, sine.ptr(), cosine.ptr(),
+                                                     packed.ptr() + (h + i) * 64, scale.ptr() + (h + i) * 4, valid, kN);
+                        }
                     }
+                    asc_sync_intra_arrive(PIPE_V, 2 + out);
+                    ++sequence;
                 }
-                set_intra_block(PIPE_V, sub, 2 + out);
-                ++sequence;
-            }
-            if (valid) {
-                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                const uint64_t offset = first * 32 + head;
-                copy_ub_to_gm(q + offset * 64, packed, valid, kGroupHeads * 64, 32 * 64);
-                copy_ub_to_gm(qsf + offset * 4, scale, valid, kGroupHeads * 4, 32 * 4);
-                asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-                asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                if (valid) {
+                    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    const uint64_t offset = first * 32 + head + band;
+                    copy_ub_to_gm(q + offset * 64, packed, valid, kStoreHeads * 64, 32 * 64);
+                    copy_ub_to_gm(qsf + offset * 4, scale, valid, kStoreHeads * 4, 32 * 4);
+                    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                }
             }
         }
     }
@@ -300,7 +304,7 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
                     finish_w(scores, w + first * kHeads, softmax_scale, valid);
                 }
             }
-            set_intra_block(PIPE_V, sub, 2 + slot);
+            asc_sync_intra_arrive(PIPE_V, 2 + slot);
         }
         ++sequence;
     };
@@ -311,6 +315,12 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
         if (block_idx < 16)
             project_q_head_groups<2>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
                                      sequence);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    } else if (tokens % (kQRows * get_block_num()) == 0) {
+        // Whole waves of row tiles give every core a complete 32-head row tile.
+        project_q_head_groups<32, 16>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
+                                      sequence);
+#endif
     } else if (tokens >= 256) {
         project_q_head_groups<16>(qr, wqb, descale_qr, descale_wqb, rope_sin, rope_cos, q, descale_q, tokens,
                                   sequence);
