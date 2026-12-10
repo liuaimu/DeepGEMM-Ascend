@@ -1,6 +1,9 @@
 #pragma once
 
 #include <deep_gemm/mega_compressor_prefill.hpp>
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#include <deep_gemm/simd/mega_compressor_group_decode.hpp>
+#endif
 
 namespace deep_gemm::mega_compressor {
 
@@ -222,6 +225,15 @@ __global__ __mix__(1, 2) void mega_compressor_impl(Args) {
         set_intra_block(PIPE_FIX, 1, 0);
     } else {
         const uint32_t sub = asc_get_sub_block_id();
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+        if constexpr (Ratio == 2) {
+            const uint32_t groups = decode_groups_per_request(a, Cores * 2);
+            if (groups) {
+                run_decode_groups<RecordBytes, RotaryDim, Neox>(a, groups, sub);
+                return;
+            }
+        }
+#endif
         wait_intra_block(PIPE_MTE2, sub, 0);
         constexpr PipeEvent<PIPE_MTE2, PIPE_V> projected{0};
         notify(projected);
