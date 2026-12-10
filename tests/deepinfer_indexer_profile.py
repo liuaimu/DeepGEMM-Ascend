@@ -5,10 +5,13 @@ from decimal import Decimal
 from pathlib import Path
 import re
 from statistics import median
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 
 GEMM = re.compile(r'(fp8|bf16)_gemm_implILNS_5MajorE0ELS1_0ELj0ELj(\d+)ELj(\d+)E')
 TRANSFORM = '_fused_norm_rope_cast_store_kvcache_kernel'
+WORKBOOKS = {'decode': 'kernel_details-DeepInfer-D.xlsx', 'prefill': 'kernel_details-P-deepseek.xlsx'}
 KERNEL_NAMES = {
     'w_projection': 'bf16_gemm_impl',
     'w_slice': 'aclnnInplaceCopy_SliceAiCore_Slice',
@@ -43,12 +46,16 @@ def find_index_q(window):
     raise ValueError('Ambiguous index Q transform between the joint Q-B GEMM and MQA logits')
 
 
-def extract_layer(window, tokens):
-    w = window[0]
+def joint_q_index(window):
     q_indices = [i for i, r in enumerate(window) if gemm(r) == ('fp8', '36864', '1280')]
     if len(q_indices) != 1:
-        raise ValueError(f'Expected one joint Q-B GEMM after W task {w["Task ID"]}')
-    q = q_indices[0]
+        raise ValueError(f'Expected one joint Q-B GEMM after W at {window[0]["Start Time(us)"]}')
+    return q_indices[0]
+
+
+def extract_layer(window, tokens):
+    w = window[0]
+    q = joint_q_index(window)
     width = gemm(w)[1]
     stages = [('w_projection', w)]
     if width == '1056':
@@ -60,26 +67,20 @@ def extract_layer(window, tokens):
                 or cast['Name'] != 'aclnnInplaceCopy_CastAiCore_Cast'
                 or cast['Input Shapes'].strip('"') != shape or cast['Output Shapes'].strip('"') != shape
                 or cast['Input Data Types'] != 'FLOAT' or cast['Output Data Types'] != 'DT_BF16'):
-            raise ValueError(f'Unexpected slice/cast of joint W, task {w["Task ID"]}')
+            raise ValueError(f'Unexpected slice/cast of joint W at {w["Start Time(us)"]}')
         stages.extend([('w_slice', sliced), ('w_cast_bf16', cast)])
     elif any(r['Name'] in ('aclnnInplaceCopy_SliceAiCore_Slice', 'aclnnInplaceCopy_CastAiCore_Cast')
              for r in window[1:q]):
-        raise ValueError(f'Unrecognized W32 slice/cast before task {window[q]["Task ID"]}')
+        raise ValueError(f'Unrecognized W32 slice/cast before Q at {window[q]["Start Time(us)"]}')
     stages.extend([('joint_qb', window[q]), ('index_q_rope_fp4', find_index_q(window[q + 1:]))])
     return width, stages
 
 
-def read_model_profile(directory, phase):
-    markers = read_csv(directory / 'operator_details.csv')
-    batches = {int(m[1]) for r in markers if (m := re.fullmatch(r'deepinfer:launch_forward_N\d+_B(\d+)', r['Name']))}
-    if len(batches) != 1:
-        raise ValueError(f'Expected one main-model token count in {directory}, found {batches}')
-    tokens = batches.pop()
+def layer_windows(tasks):
     streams = defaultdict(list)
-    for r in read_csv(directory / 'kernel_details.csv'):
-        streams[r['Device_id'], r['Stream ID']].append(r)
-    samples = []
-    for (device, stream), rows in streams.items():
+    for r in tasks:
+        streams[r['Device_id'], r.get('Stream ID', '')].append(r)
+    for stream, rows in streams.items():
         rows.sort(key=lambda r: Decimal(r['Start Time(us)'].strip()))
         start = None
         for i, row in enumerate(rows):
@@ -91,35 +92,120 @@ def read_model_profile(directory, phase):
             elif kind == ('fp8', '36864', '1280') and start is None:
                 raise ValueError('Joint Q-B task without a preceding W projection')
             elif start is not None and is_logits(row):
-                width, stages = extract_layer(rows[start:i], tokens)
-                for stage, task in stages:
-                    duration = Decimal(task['Duration(us)'].strip())
-                    if not duration.is_finite() or duration <= 0:
-                        raise ValueError(f'Invalid device duration in {directory}')
-                    samples.append(dict(phase=phase, t=tokens, w_width=width, stage=stage,
-                                        w_start_us=rows[start]['Start Time(us)'].strip(),
-                                        device=device, stream=stream, task_id=task['Task ID'],
-                                        start_us=task['Start Time(us)'].strip(),
-                                        duration_us=duration, name=task['Name']))
+                yield stream, rows[start:i]
                 start = None
         if start is not None:
             raise ValueError(f'Incomplete Q/W sequence at the end of stream {stream}')
+
+
+def layer_samples(window, phase, t):
+    width, stages = extract_layer(window, t)
+    for stage, task in stages:
+        duration = Decimal(task['Duration(us)'].strip())
+        if not duration.is_finite() or duration <= 0:
+            raise ValueError(f'Invalid device duration at {task["Start Time(us)"]}')
+        sample = dict(phase=phase, t=t, w_width=width, stage=stage,
+                      w_start_us=window[0]['Start Time(us)'].strip(), device=task['Device_id'],
+                      stream=task.get('Stream ID', ''), task_id=task.get('Task ID', ''),
+                      start_us=task['Start Time(us)'].strip(), duration_us=duration, name=task['Name'])
+        if 'excel_row' in task:
+            sample['excel_row'] = task['excel_row']
+        yield sample
+
+
+def read_model_profile(directory, phase):
+    markers = read_csv(directory / 'operator_details.csv')
+    batches = {int(m[1]) for r in markers if (m := re.fullmatch(r'deepinfer:launch_forward_N\d+_B(\d+)', r['Name']))}
+    if len(batches) != 1:
+        raise ValueError(f'Expected one main-model token count in {directory}, found {batches}')
+    tokens = batches.pop()
+    windows = layer_windows(read_csv(directory / 'kernel_details.csv'))
+    samples = [sample for _, window in windows for sample in layer_samples(window, phase, tokens)]
     if not samples:
         raise ValueError(f'No supported index layers found in {directory}')
     return tokens, samples
 
 
+def workbook_tasks(path):
+    # These profiler exports each have one worksheet and no formula-based task data.
+    with ZipFile(path) as z:
+        sheets = [n for n in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml', n)]
+        if len(sheets) != 1:
+            raise ValueError(f'Expected one kernel-details worksheet in {path}')
+        strings = []
+        if 'xl/sharedStrings.xml' in z.namelist():
+            strings = [''.join(t.text or '' for t in s.findall('.//{*}t'))
+                       for s in ElementTree.fromstring(z.read('xl/sharedStrings.xml'))]
+        sheet = ElementTree.fromstring(z.read(sheets[0]))
+    headers = {}
+    for row in sheet.findall('.//{*}sheetData/{*}row'):
+        cells = {}
+        for cell in row.findall('{*}c'):
+            col = re.match(r'[A-Z]+', cell.attrib['r'])[0]
+            value = cell.findtext('{*}v', '')
+            if cell.get('t') == 's':
+                value = strings[int(value)]
+            elif cell.get('t') == 'inlineStr':
+                value = ''.join(t.text or '' for t in cell.findall('.//{*}t'))
+            cells[col] = value
+        if row.attrib['r'] == '1':
+            headers = cells
+        else:
+            task = {headers[col]: val for col, val in cells.items() if col in headers}
+            if task.get('Name'):
+                # Excel stores these decimal microseconds as binary doubles.
+                task['Duration(us)'] = str(float(task['Duration(us)']))
+                task['excel_row'] = row.attrib['r']
+                yield task
+
+
+def workbook_samples(path, phase):
+    previous = {}
+    for stream, window in layer_windows(workbook_tasks(path)):
+        projection_names = (window[0]['Name'], window[joint_q_index(window)]['Name'])
+        evidence = []
+        for r in window:
+            # W slice/cast or candidate-block fill/add: first output dimension is T.
+            name, shape = r['Name'], r['Output Shapes'].strip('"')
+            if name in ('aclnnInplaceCopy_SliceAiCore_Slice', 'aclnnInplaceCopy_CastAiCore_Cast'):
+                match = re.fullmatch(r'(\d+),32', shape)
+            elif name in ('aclnnInplaceFillScalar_FillAiCore_Fill', 'aclnnAdd_AddAiCore_Add'):
+                match = re.fullmatch(r'(\d+),2048', shape)
+            else:
+                continue
+            if match:
+                evidence.append((int(match[1]), r['excel_row']))
+        if evidence:
+            if len({t for t, _ in evidence}) != 1:
+                raise ValueError(f'Conflicting token counts at workbook rows {evidence}')
+            t, anchor = evidence[0]
+            basis = 'shape'
+        elif stream in previous and previous[stream][0] == projection_names:
+            # The preceding index layer used the same W and Q-B specializations.
+            _, t, anchor = previous[stream]
+            basis = 'inferred_from_preceding_shape'
+        else:
+            raise ValueError(f'No token-count evidence for W at workbook row {window[0]["excel_row"]}')
+        previous[stream] = projection_names, t, anchor
+        for sample in layer_samples(window, phase, t):
+            yield dict(sample, workbook=path.name, t_basis=basis, t_anchor_row=anchor)
+
+
 def report_model_profiles(root, tokens, out):
     all_samples = []
-    observed = set()
-    for phase in ('prefill', 'decode'):
-        directory = root / f'{phase}_csv'
-        if not directory.is_dir():
-            continue
-        t, samples = read_model_profile(directory, phase)
-        if t in tokens:
-            observed.add(t)
-            all_samples.extend(samples)
+    data = root / 'data' if (root / 'data').is_dir() else root
+    if any((data / name).is_file() for name in WORKBOOKS.values()):
+        for phase, name in WORKBOOKS.items():
+            if (data / name).is_file():
+                all_samples.extend(r for r in workbook_samples(data / name, phase) if r['t'] in tokens)
+    else:
+        for phase in ('prefill', 'decode'):
+            directory = root / f'{phase}_csv'
+            if directory.is_dir():
+                t, samples = read_model_profile(directory, phase)
+                if t in tokens:
+                    all_samples.extend(samples)
+    observed = {row['t'] for row in all_samples}
     if missing := set(tokens) - observed:
         raise ValueError(f'No DeepInfer model capture for T={sorted(missing)} in {root}')
     groups = defaultdict(list)

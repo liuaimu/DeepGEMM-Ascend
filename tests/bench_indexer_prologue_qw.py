@@ -197,7 +197,7 @@ def main():
     p.add_argument('--paths', choices=('small', 'dsl-small', 'dsl', 'native'), nargs='+',
                    help='small reads DeepInfer model tasks; dsl-small runs the standalone DSL decomposition')
     p.add_argument('--deepinfer-profile-root', type=Path,
-                   help='directory containing prefill_csv/ and/or decode_csv/ from DeepInfer msprof')
+                   help='DeepInfer data directory with Decode/Prefill workbooks, its parent, or a legacy CSV export root')
     p.add_argument('--t', nargs='+', type=int, default=[96, 4096])
     p.add_argument('--device', type=int, default=0)
     p.add_argument('--dsl-path', type=Path)

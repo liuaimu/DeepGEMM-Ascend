@@ -61,14 +61,16 @@ The minimum-normal regression uses a single nonzero FP8 input channel and two E8
 
 ## Performance measurement
 
-To report the actual DeepInfer small operators, pass the model profile directory containing `prefill_csv/` and `decode_csv/`. Each contains the msprof exports `operator_details.csv` and `kernel_details.csv`. This reads the V4.1 Flash index layers with the joint 36864-column Q-B projection. It writes separate medians for standalone W32 and shared W1056 layers and records each contributing device task in `deepinfer-small-tasks.csv`.
+To reproduce the DeepInfer measurements, pass the directory containing the two msprof workbooks, `kernel_details-DeepInfer-D.xlsx` (Decode) and `kernel_details-P-deepseek.xlsx` (Prefill). The report groups each device task's `Duration(us)` by phase, token count and W projection width. T=1 selects the compact W32 segment in the Prefill capture.
 
 ```sh
 python tests/bench_indexer_prologue_qw.py --paths small \
-    --deepinfer-profile-root /path/to/DeepInfer-profile --t 96 4096 --out ipqw-model
+    --deepinfer-profile-root /path/to/DeepInfer/data --t 96 4096 1 --out ipqw-model
 ```
 
-DeepInfer produces BF16 Q projection intermediates and BF16 index weights. The joint projection also produces the main attention Q. Its device duration cannot be charged in full to the indexer or used as the numerator of an isolated indexer speedup. See the [model measurements](仿真与优化.md).
+`deepinfer-small-tasks.csv` records the source workbook and row, plus the shape evidence for T. `t_anchor_row` identifies the row with the shape, and `t_basis` indicates whether the shape was observed in this call or inferred from the preceding calls with matching projections. `deepinfer-small-medians.csv` reports the kernel name, sample count and median for each stage. Older exports under `prefill_csv/` and `decode_csv/` are also supported.
+
+DeepInfer produces BF16 Q projection intermediates and BF16 index weights. Its joint Q-B projection also produces the main attention Q, so its full duration includes work outside the isolated indexer. See the [model measurements](仿真与优化.md).
 
 Run the benchmark with an installed copy of the original CANNBot-DSL on the same NPU. Set `--dsl-path` to the reference checkout's `samples/attention` directory. The priority workloads are T=96 (decode) and T=4096 (prefill).
 
