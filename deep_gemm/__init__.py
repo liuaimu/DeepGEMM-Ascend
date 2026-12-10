@@ -84,6 +84,7 @@ from ._C import (
     fp8_fp4_sparse_mqa_logits_topk,
     # Mega kernels
     bf16_mega_gate,
+    mega_compressor,
     # Layout kernels
     transform_sf_into_required_layout,
     transform_k_grouped_sf_into_required_layout,
