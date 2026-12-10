@@ -26,8 +26,9 @@ __aicore__ inline void project(__gm__ T* x, __gm__ T* weight, __gm__ int16_t* x_
     constexpr uint32_t kN = kQ ? 128 : 32;
     constexpr uint32_t kK = kQ ? 1280 : 5120;
     constexpr uint32_t kWeightRows = kQ ? 32 * kN : kN;
-    constexpr uint32_t kL1K = (kQ || kShortW) ? kK : 1024;
-    constexpr uint32_t kL0K = kShortW ? 512 : 256;
+    constexpr bool kWideW = !kQ && !kShortW && kM == 128;
+    constexpr uint32_t kL1K = (kQ || kShortW) ? kK : kWideW ? 512 : 1024;
+    constexpr uint32_t kL0K = kShortW ? 512 : kWideW ? 128 : 256;
     constexpr uint32_t kScalePairs = kL1K / MX_SF_DIVISOR;
     constexpr uint32_t kL1Stages = (kQ || kShortW) ? 1 : 2;
     constexpr uint32_t kL0Stages = 2;
@@ -265,6 +266,12 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
     constexpr uint32_t kQRows = 2 * kBlockM;
     asc_init();
     uint32_t sequence = 0;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // A 128-row W tile halves duplicate weights once all cores can own a full tile.
+    const bool wide_w = tokens / kQRows >= get_block_num();
+#else
+    constexpr bool wide_w = false;
+#endif
     const auto run_tile = [&](auto is_q, uint32_t start, uint32_t head, uint32_t rows, bool first_weight) __aicore__ {
         constexpr bool kQ = decltype(is_q)::value;
         const uint32_t slot = sequence & 1;
@@ -273,6 +280,8 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
                 project<true, kQRows>(qr, wqb, descale_qr, descale_wqb, start, head, rows, first_weight, sequence);
             else if (tokens <= 128)
                 project<false, 16, true>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
+            else if (wide_w)
+                project<false, kQRows>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
             else
                 project<false, kBlockM>(x, ww, nullptr, nullptr, start, 0, rows, true, sequence);
         } else {
@@ -310,7 +319,7 @@ __global__ __mix__(1, 2) void indexer_prologue_qw_impl(__gm__ bfloat16_t* x, __g
             for (uint32_t start = 0; start < tokens; start += kQRows)
                 run_tile(std::true_type{}, start, head, min(kQRows, tokens - start), start == 0);
     }
-    const uint32_t w_rows = tokens <= 128 ? 16u : kBlockM;
+    const uint32_t w_rows = tokens <= 128 ? 16u : wide_w ? kQRows : kBlockM;
     const uint32_t w_begin = concurrent ? 16u : 0u;
     if (block_idx >= w_begin) {
         const uint32_t first = (block_idx - w_begin) * w_rows;
