@@ -74,6 +74,7 @@ from ._C import (
     mega_mhc, mega_mhc_gate,
     # Attention kernels
     indexer_prologue_qw,
+    index_prolog_k,
     fp8_fp4_mqa_logits,
     fp8_fp4_mqa_logits_topk,
     get_paged_mqa_logits_metadata,
