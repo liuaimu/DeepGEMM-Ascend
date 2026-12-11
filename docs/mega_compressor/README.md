@@ -1,5 +1,7 @@
 # mega_compressor
 
+2026-12-11 的 CV 优化已在 Ascend950DT 卡 5 复测，覆盖两种 96-token Decode 和 4096-token Prefill。[最新融合、拆分链和 cannbot-dsl 耗时](card5.md) · [各小算子耗时](card5_breakdown.md)
+
 `deep_gemm.mega_compressor` 在 Ascend 950 上完成 BF16 KV/gate 投影、按特征的 softmax pooling、RMSNorm、尾部 RoPE、动态量化和分页 cmpKV 写入。返回的 BF16 张量是 **RoPE 前的 RMSNorm**，可以直接作为 DeepInfer index-K 投影的输入。
 
 ```python

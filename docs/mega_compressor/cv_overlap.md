@@ -23,7 +23,7 @@ python benchmarks/mega_compressor_overlap.py path/to/record/kernel.db > overlap.
 | 4K 分片 `8421969` | 每颗 AIV 为自己收尾的 16 行保留一个 BF16 分片，另外三个分片经 GM 交换。每次调用的 pooling 中间量读写合计从 8 MiB 减至 3 MiB。每颗 AIV 增加 4 KiB 私有 UB，整行 RMS 的 FP32 FMA 与 warp 归约顺序沿用原版。 |
 | 48-token 双波 `c1c2c1b` | `16×6` 的每波覆盖八个完整请求。前八个请求的压缩可与后八个请求的投影重叠，每核的投影块由 48×64 改为 48×32。 |
 
-最终设备代码为 `d498a58`，逐颗通知两条 AIV 的 4K 同步对照为 `dd74209`。两种格式从板测工具链和模拟器环境独立重编的四个内核分别逐字节相同。
+通用设备代码为 `d498a58`，逐颗通知两条 AIV 的 4K 同步对照为 `dd74209`。两种格式从板测工具链和模拟器环境独立重编的四个内核分别逐字节相同。
 
 cannbot-dsl 的参考代码位于 `samples/attention/mega_compressor/mega_compressor.py`。这里沿用了按压缩窗口分配 Vector 工作、让投影片段留在 UB 并在消费者之间显式同步的做法。RoPE、动态量化、分页写入和 pre-RoPE 返回值沿用 DeepGemm-Ascend 中的完整接口。
 
@@ -46,7 +46,14 @@ cannbot-dsl 的参考代码位于 `samples/attention/mega_compressor/mega_compre
 
 在这批输入上，各版本的 RMSNorm、FP32 ring 和整页 cmpKV 逐字节一致。多窗口短序列每行的 RMS 归约由两个 warp 改为八个 warp，FP32 加法次序随之改变，常规精度验收沿用原有 BF16 容差。
 
-96×1 走现有单 token 路径。原版与最终 ELF 都完成全部 96 行、48 个有效槽的比较。第 0 物理组的 MMAD 与 SIMT 运算交集均为零，FP4 的组内跨度为 33.08 / 33.22 µs，FP8 的组内跨度为 27.99 / 29.30 µs，顺序为原版 / 最终版。
+96×1 单 token Decode 在 `ccdd30e` 中按格式分派。FP4 的 64 维交错 RoPE 走专用入口，复用同一投影与 SIMT 收尾，AIV 提前将调用参数放入 UB。FP8 沿用通用入口。以下三份 ELF 使用相同输入，各采集 32 个物理组，顺序为冻结原版、`d498a58` 通用版、专用入口。每个格式的三次运行都对比了全部 RMSNorm、FP32 ring 和物理缓存字节。
+
+| 96×1 | 原版跨度（µs） | 通用版跨度（µs） | 专用入口跨度（µs） | 选用入口 | 选用入口的 Vector 尾段（µs） |
+|---|---:|---:|---:|---|---:|
+| FP4 | 32.38 | 33.98 | 31.51 | 专用 | 18.62 |
+| FP8 | 28.90 | 30.02 | 29.31 | 通用 | 17.86 |
+
+在全部六次 96×1 采集中，第一条 AIV 运算都出现在全片最后一条 MMAD 之后。专用入口在模拟器上缩短了两种格式的指令跨度，真实板测只在 FP4 上获益。格式分派采用同板交错复测结果。[卡 5 设备结果](card5.md)
 
 ## 4096-token Prefill
 
@@ -67,26 +74,8 @@ cannbot-dsl 的参考代码位于 `samples/attention/mega_compressor/mega_compre
 
 在 FP8 采样组中，第一波 finish 的 SIMT ALU 工作由 9.46 µs 减至 7.77 µs，两版都被第二波 MMAD 完全覆盖。第二波的 pooling 与 finish 均在最后一次 MMAD 之后；尾段内实际 ALU 忙时由 13.30 µs 减至 10.36 µs。同口径下 FP4 的尾段 ALU 忙时由 13.89 µs 减至 11.39 µs。余下的尾段还含访存、控制和等待。
 
-FP4、FP8 均对照了冻结原版的完整输出，每次 2048 行 BF16 RMSNorm、完整 FP32 ring 和包含未写 slot 的物理 cmpKV 页逐字节相同。独立 CPU 回归为 18 项通过、21 个 NPU 用例因设备不可用而跳过。
+FP4、FP8 均对照了冻结原版的完整输出，每次 2048 行 BF16 RMSNorm、完整 FP32 ring 和包含未写 slot 的物理 cmpKV 页逐字节相同。完整回归的真实 NPU 运行及 CPU 参考比较见[卡 5 验证](card5.md)。
 
 ## A5 板测对照
 
-12 月 10 日至 11 日尝试在 `a5_16_200` 初始化可见的空闲卡，驱动返回 EL0020 独占错误，本轮候选的正常入口、graph32 耗时和新增板上加速比均待实测。下表为本次源码冻结之前已经采集的**同板原版**耗时，单位为 µs/次。采用 32 次调用的图，8 次重放，11 个样本的中位数。
-
-| 输入 | cmpKV | 历史融合 | 同形状拆分链 | DSL 完整链 | 拆分链 / 历史融合 |
-|---|---|---:|---:|---:|---:|
-| Decode 96×1 | FP4 | 28.037 | 89.762 | 412.44 | 3.20× |
-| Decode 96×1 | FP8 | 22.994 | 69.837 | 390.58 | 3.04× |
-| Decode 16×6 | FP4 | 32.948 | 89.660 | 68.44 | 2.72× |
-| Decode 16×6 | FP8 | 25.933 | 69.815 | 48.23 | 2.69× |
-| Prefill 1×4096 | FP4 | 122.892 | 262.922 | 222.92 | 2.14× |
-| Prefill 1×4096 | FP8 | 122.468 | 205.692 | 166.71 | 1.68× |
-
-DSL 在 96×1 下以三次串行的 32×1 调用完成整批；其完整链包括拆分的 RoPE、量化及写缓存。DeepInfer 既有整模 profiling 的四次主 KV 发射合计是 Decode 29.314 µs、Prefill 141.712 µs，包含生成额外 32 个 index 通道的 1056 列共享投影。模型记录未标出缓存格式或 Decode 的 B×S。本次没有运行 DeepInfer。各次发射和拆分链的逐算子数据见[耗时明细](timings.md)。
-
-有独占卡后，从相应分支安装扩展，再用相同参数复测拆分链与融合调用。
-
-```bash
-python -m pytest -q tests/test_mega_compressor.py tests/test_mega_compressor_cv.py
-python benchmarks/time_mega_compressor.py --baseline decomposed --calls 32 --replays 8 --pairs 11 --csv graph32.csv
-```
+`a5_16_200` 的 Ascend950DT_9582 卡 5 已实测原版、候选和最终分派。板测报告列出同形状拆分链、cannbot-dsl 核心与完整链、旧版与最终融合，以及生产 DeepInfer 已有记录。设备事件计时与这里的指令跨度分别列出。[板测耗时和加速比](card5.md) · [逐阶段、逐设备 kernel 明细](card5_breakdown.md)
