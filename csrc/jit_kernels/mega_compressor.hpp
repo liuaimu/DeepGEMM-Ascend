@@ -7,7 +7,15 @@ namespace deep_gemm::mega_compressor {
 
 static void launch(const Args& args, uint32_t hidden, uint32_t ratio, uint32_t record_bytes,
                    uint32_t rotary_dim, bool neox, int cores, aclrtStream stream) {
-    const auto code = std::format(R"(
+    const bool b96_decode = record_bytes == 288 && rotary_dim == 64 && !neox && hidden == 5120 && ratio == 2 &&
+                            args.batch == 96 && args.tokens == 96 && !args.cu && !args.cu_out &&
+                            cores == 32 && runtime->get_npu_arch() == 3510;
+    const auto code = b96_decode ? std::format(R"(
+#include <deep_gemm/mega_compressor_decode_b96.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_compressor::decode_b96_impl<{},{},{}>);
+}}
+)", record_bytes, rotary_dim, neox) : std::format(R"(
 #include <deep_gemm/mega_compressor.hpp>
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_compressor::mega_compressor_impl<{},{},{},{},{},{}>);
