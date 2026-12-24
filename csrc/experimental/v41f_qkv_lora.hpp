@@ -55,7 +55,8 @@ static void v41f_qkv_lora(
     const int64_t num_slots = cache.size(0) * cache.size(1);
 
     // Instantiate, compile and launch the fused kernel
-    const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
+    // Route M == 288 to single-M-block template; keep all other M on original 256 cap.
+    const uint32_t block_m = m == 288 ? 288u : uint32_t(std::min<int64_t>(aligned(m, FRAC_MN), 256));
     const auto code = std::format(R"(
 #include <deep_gemm/experimental/v41f_qkv_lora.hpp>
 
