@@ -12,12 +12,29 @@ template <
     uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
-    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    uint32_t kMixBlockM = kEpilogueBlockM, bool kResidentY = false,
+    bool kEarlyStoreNewResidual = true, bool kUnlockBM16FN3Rms = false,
+    bool kAltPostBM16 = false, bool kL1NewRes2Stage = false,
+    bool kPreloadRMSWeight = false, bool kFusedPipeNQ = false,
+    bool kFastMixReg = false
 >
 __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
-    static_assert(BLOCK_M == 16 or BLOCK_M == 32);
+    static_assert(BLOCK_M == 16 or BLOCK_M == 24 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
+    static_assert(kMixBlockM == 8 or kMixBlockM == 16);
+    static_assert(kMixBlockM == kEpilogueBlockM or (not kResidentY and kMixOnTailAIVs and kMixBlockM == 16 and kEpilogueBlockM == 8));
+    static_assert(not kResidentY or (kIsSFRowMajor and kStoreBF16 and kStoreFP8 and kFullMBlocks and kSplitNormQuant and kMixOnTailAIVs and kEpilogueBlockM == 8 and kMixBlockM == 8 and BLOCK_M == 24));
+    static_assert(not kUnlockBM16FN3Rms or (BLOCK_M == 16 and kMixOnTailAIVs and kFullMBlocks and kSplitNormQuant));
+    static_assert(kEarlyStoreNewResidual or (BLOCK_M == 16 and kMixOnTailAIVs and kFullMBlocks));
+    static_assert(not kAltPostBM16 or (not kResidentY and BLOCK_M == 16 and kMixOnTailAIVs and kFullMBlocks and kNumSubAIVs == 2));
+    static_assert(not kL1NewRes2Stage or (BLOCK_M == 16 and kMixOnTailAIVs));
+    static_assert(not kPreloadRMSWeight or not kResidentY);
+    static_assert(not kFusedPipeNQ or (not kResidentY and kMixOnTailAIVs and kSplitNormQuant));
+    static_assert(not kFastMixReg or (kMixBlockM == 8 or kMixBlockM == 16));
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
+    constexpr uint32_t PADDED_BLOCK_M = aligned(BLOCK_M, FRAC_MN);
+    constexpr uint32_t kWSBlockM = BLOCK_M == 24 ? 96u : kWorkspaceBlockM;
     static_assert(kStoreBF16 or kStoreFP8);
     asc_init();
     const auto& args = get_replicated_args<KernelArgs>();
@@ -33,6 +50,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     static_assert(NORM_BLOCK_H > 0 and SHAPE_H % NORM_BLOCK_H == 0 and NORM_BLOCK_H % BLOCK_H == 0);
     constexpr uint32_t kHiddenPerSplit = SHAPE_H / kNumKSplits;
     static_assert(SHAPE_K % (kNumKSplits * BLOCK_K) == 0);
+    static_assert(not kResidentY or (NORM_BLOCK_H == kHiddenPerSplit and kHiddenPerSplit % MX_SF_DIVISOR == 0));
 
     // Post MAD geometry
     //                           [ residual (16x128) ]
@@ -53,14 +71,15 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kPrenormMadK = MAD_K;
     constexpr uint32_t kNumPrenormMadsPerBlock = BLOCK_K / kPrenormMadK;
 
-    // Post L0C -> UB -> VF; each AIV casts two FIXPIPE outputs to FP32 NZ at a time
-    constexpr uint32_t kNumPostFixesPerVF = 2;
+    // Post L0C -> UB -> VF; cast 2 FIXPIPE outputs when SUB_BLOCK_M is a multiple of 8, else 1 (e.g. M24/SUB12)
+    constexpr uint32_t kNumPostFixesPerVF = (SUB_BLOCK_M % 8 == 0 and not kAltPostBM16) ? 2 : 1;
     constexpr uint32_t kPostVFBlockM = kNumPostFixesPerVF * kNumTokensPerPostMad;
     constexpr uint32_t kNumPostVFBlocks = SUB_BLOCK_M / kPostVFBlockM;
     static_assert(SUB_BLOCK_M % kPostVFBlockM == 0);
 
-    // split-k cross-core storage stages
-    constexpr uint32_t kNumMBlocksPerChunk = kNumTokensPerChunk / BLOCK_M;
+    // split-k cross-core storage stages (kResidentY uses stage-aligned chunk capacity; BLOCK_M=24 non-ResY is <= 96)
+    constexpr uint32_t kTokensPerChunk = kResidentY ? (kNumL1CoeffStages * kNumAICoresPerSplit * BLOCK_M) : (BLOCK_M == 24 ? 96u : kNumTokensPerChunk);
+    constexpr uint32_t kNumMBlocksPerChunk = kTokensPerChunk / BLOCK_M;
     constexpr uint32_t kNumPrenormL0CStages = kNumMBlocksPerChunk / kNumAICoresPerSplit;
 
     // post buffers and stages
@@ -73,11 +92,11 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr ub_ptr<bfloat16_t> ub_new_residual{SUB_BLOCK_M, BLOCK_K};
 
     // prenorm buffers and stages
-    constexpr uint32_t kNumL1NewResidualStages = 1;
+    constexpr uint32_t kNumL1NewResidualStages = kL1NewRes2Stage ? 2u : 1u;
     constexpr uint32_t kNumUBNewResidualStages = 2;
-    constexpr uint32_t kNumMaxL1FNStages = BLOCK_M == 32 and kMixOnTailAIVs ? 3 : (BLOCK_M == 16 ? 2 : 1);
+    constexpr uint32_t kNumMaxL1FNStages = ((BLOCK_M == 32 or BLOCK_M == 24 or (BLOCK_M == 16 and kUnlockBM16FN3Rms)) and kMixOnTailAIVs) ? 3 : (BLOCK_M == 16 ? 2 : 1);
     // Separate Post reads and NewResidual writes across L1 banks when Post fits in the first bank
-    constexpr l1_ptr<float> l1_new_residual{BLOCK_M, BLOCK_K, (l1_x.offset(kNumL1XStages) < L1SizeBytes / 2 ? L1SizeBytes / 2 : l1_x.offset(kNumL1XStages))};
+    constexpr l1_ptr<float> l1_new_residual{PADDED_BLOCK_M, BLOCK_K, (l1_x.offset(kNumL1XStages) < L1SizeBytes / 2 ? L1SizeBytes / 2 : l1_x.offset(kNumL1XStages))};
     constexpr l1_ptr<float> l1_fn{BLOCK_N, BLOCK_K, l1_new_residual.offset(kNumL1NewResidualStages)};
 
     static_assert(l1_fn.offset(1) <= L1SizeBytes);
@@ -98,7 +117,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
     constexpr uint32_t kFFTSChunkFlagOffset = 0;
 
     // Workspace for Prenorm partials and HC/RMS square sums
-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
+    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m, kWSBlockM);
     const gm_ptr<float> gm_prenorm(kNumHCOutputs, reinterpret_cast<uintptr_t>(workspace_layout.prenorm.get_ptr(workspace)));
     const gm_ptr<float> gm_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.hc_sqr_sum.get_ptr(workspace)));
     const gm_ptr<float> gm_rms_sqr_sum(1, reinterpret_cast<uintptr_t>(workspace_layout.rms_sqr_sum.get_ptr(workspace)));
@@ -120,11 +139,11 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         constexpr uint32_t kNumFNMadSlicesPerPostL0BStage = ceil_div(kPostMadN * kPostMadK * sizeof(bfloat16_t), BLOCK_N * kPrenormMadK * sizeof(float));
 
         // Post aliases the upper FN L0B slices; L0A and L0C regions are disjoint
-        constexpr l0a_ptr<float> l0a_new_residual{kPrenormMadM, kPrenormMadK};
+        constexpr l0a_ptr<float> l0a_new_residual{PADDED_BLOCK_M, kPrenormMadK};
         constexpr l0a_ptr<bfloat16_t> l0a_coeff{kPostMadM, kNumFP32toBF16Splits * kPostMadK, l0a_new_residual.offset(kNumPrenormL0AStages)};
         constexpr l0b_ptr<float> l0b_fn{BLOCK_N, kPrenormMadK};
         constexpr l0b_ptr<bfloat16_t> l0b_residual_x{kPostMadN, kPostMadK, l0b_fn.offset(kNumPrenormMadsPerBlock - kNumPostL0BStages * kNumFNMadSlicesPerPostL0BStage)};
-        constexpr l0c_ptr<float> l0c_prenorm{kPrenormMadM, BLOCK_N};
+        constexpr l0c_ptr<float> l0c_prenorm{PADDED_BLOCK_M, BLOCK_N};
         constexpr l0c_ptr<float> l0c_new_residual{kPostMadM, kPostMadN, l0c_prenorm.offset(kNumPrenormL0CStages)};
 
         // Local buffer IDs
@@ -167,8 +186,10 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         asc_enable_hf32();
         asc_enable_hf32_trans(0);
 
-        fill_l1(l1_residual.ptr<int16_t>(), int16_t(0), 1, l1_residual.size_per_stage() * kNumL1ResidualStages / kDataBlockBytes, 0);
-        fill_l1(l1_x.ptr<int16_t>(), int16_t(0), 1, l1_x.size_per_stage() * kNumL1XStages / kDataBlockBytes, 0);
+        // Partial residual stages are zero-filled in load_residual_gm2l1; l1_x only needs
+        // startup zeroing when SUB_BLOCK_M < kPostMadXK (vf_pack_x_nz writes all SUB_BLOCK_M rows).
+        if constexpr (SUB_BLOCK_M < kPostMadXK)
+            fill_l1(l1_x.ptr<int16_t>(), int16_t(0), 1, l1_x.size_per_stage() * kNumL1XStages / kDataBlockBytes, 0);
 
         // Publish initial free slots after MTE2 finishes clearing L1
         set_intra_blocks<PIPE_MTE2, kNumL1NewResidualStages, kIntraL1NewResidualFlagOffset>(0);
@@ -250,11 +271,17 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             const l1_ptr<bfloat16_t, Major::MN> l1_x_sub_blocks(BLOCK_H, kPostMadXK, l1_x[l1_x_stage_idx].addr);
             const l1_ptr<bfloat16_t, Major::K> l1_coeff_mads(kPostMadM, kNumFP32toBF16Splits * kPostMadK, l1_coeff[m_block_idx_in_core].addr);
 
-            // Finish one AIV's Post stores before switching destinations
+            // On full BM24 each AIV gets its own four-token results in order.
+            constexpr bool kAlternatePost =
+                (BLOCK_M == 24 and kFullMBlocks and kMixOnTailAIVs and
+                 SHAPE_K == 20480 and kIsSFRowMajor and kStoreBF16 and kStoreFP8 and kSplitNormQuant and
+                 kNumSubAIVs == 2 and kNumPostMadsPerBlock == 6 and kNumPostFixesPerVF == 1) or
+                (kAltPostBM16 and BLOCK_M == 16 and kFullMBlocks and kMixOnTailAIVs and
+                 kNumSubAIVs == 2 and kNumPostMadsPerBlock == 4 and kNumPostFixesPerVF == 1);
             constexpr uint32_t kNumPostMadsPerAIV = kNumPostMadsPerBlock / kNumSubAIVs;
             for (uint32_t post_mad_idx = 0; post_mad_idx < kNumPostMadsPerBlock; ++ post_mad_idx) {
-                const uint32_t sub_idx = post_mad_idx / kNumPostMadsPerAIV;
-                const uint32_t sub_post_mad_idx = post_mad_idx % kNumPostMadsPerAIV;
+                const uint32_t sub_idx = kAlternatePost ? post_mad_idx % kNumSubAIVs : post_mad_idx / kNumPostMadsPerAIV;
+                const uint32_t sub_post_mad_idx = kAlternatePost ? post_mad_idx / kNumSubAIVs : post_mad_idx % kNumPostMadsPerAIV;
                 const uint32_t sub_m_idx = m_idx + sub_idx * SUB_BLOCK_M + sub_post_mad_idx * kNumTokensPerPostMad;
                 if (kFullMBlocks or sub_m_idx < shape_m) {
                     const auto l0c_new_residual_stage = l0c_new_residual[post_l0c_stage_idx];
@@ -405,7 +432,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
                     const uint32_t prenorm_l0c_stage_idx = (m_block_idx - m_block_base_idx) / kNumAICoresPerSplit;
                     const uint32_t actual_m = kFullMBlocks ? BLOCK_M : min(shape_m - m_idx, BLOCK_M);
                     const auto l0c_prenorm_stage = l0c_prenorm[prenorm_l0c_stage_idx].as_mad_aligned(actual_m, kNumHCOutputs);
-                    const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M>(m_idx, k_split_idx);
+                    const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M, kWSBlockM>(m_idx, k_split_idx);
                     copy_l0c_to_gm(gm_prenorm.index(workspace_m_idx, 0).ptr(), l0c_prenorm_stage, actual_m,
                                    kNumHCOutputs, kNumHCOutputs, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 }
@@ -433,27 +460,58 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         constexpr uint32_t kNumUBXStages = 4;
         constexpr uint32_t kNumUBPostCoeffStages = 2;
         constexpr uint32_t kNumUBXNZStages = kNumUBPostCoeffStages;
-        constexpr ub_ptr<bfloat16_t> ub_x{SUB_BLOCK_M, BLOCK_H, ub_new_residual.offset(kNumUBNewResidualStages)};
-        constexpr ub_ptr<float> ub_post_mix{SUB_BLOCK_M, kNumRoutes, ub_x.offset(kNumUBXStages)};
-        constexpr ub_ptr<float> ub_comb_res_mix{SUB_BLOCK_M, kNumRoutes * kNumRoutes, ub_post_mix.offset(kNumUBXStages)};
-        constexpr ub_ptr<float> ub_shifted_prev_mix{SUB_BLOCK_M, kNumRoutes, ub_comb_res_mix.offset(kNumUBXStages)};
-        constexpr ub_ptr<bfloat16_t> ub_post_coeff_matrix{kNumPostMadsPerBlock / kNumSubAIVs * kPostMadM, kNumFP32toBF16Splits * kPostMadK, ub_shifted_prev_mix.offset(kNumUBXStages)};
-        constexpr ub_ptr<bfloat16_t> ub_x_nz{BLOCK_H / kPostFracK, (SUB_BLOCK_M + 1) * kPostFracK, ub_post_coeff_matrix.offset(kNumUBPostCoeffStages)};
-
-        // PreApply buffers and stages
-        constexpr uint32_t kNumUBYBF16Stages = 2;
-        constexpr ub_ptr<bfloat16_t> ub_y_bf16{SUB_BLOCK_M, BLOCK_H, ub_x_nz.offset(kNumUBXNZStages)};
-
-        // Prenorm buffers
         constexpr uint32_t FRAC_K = get_frac_k<float>();
         constexpr uint32_t VL_b32 = sizeof(vector_float) / sizeof(float);
-        constexpr uint32_t kNumUBNewResidualNZStages = 2;
-        constexpr ub_ptr<float> ub_new_residual_nz{BLOCK_K / FRAC_K, (SUB_BLOCK_M + 1) * FRAC_K, ub_y_bf16.offset(kNumUBYBF16Stages)};
+        // Full-width vector reads include inactive lanes. Reserve full-vector padding for kResidentY.
+        constexpr bool kPadFullVecUB = kResidentY;
+        constexpr uint32_t kPostMixUBFloats = kPadFullVecUB ? ((SUB_BLOCK_M / kNumTokensPerPostMad - 1) * kNumTokensPerPostMad * kNumRoutes + VL_b32) : (SUB_BLOCK_M * kNumRoutes);
+        constexpr uint32_t kShiftedPrevMixUBFloats = kPadFullVecUB ? aligned(SUB_BLOCK_M * kNumRoutes, VL_b32) : (SUB_BLOCK_M * kNumRoutes);
+        constexpr uint32_t kSqrSumUBFloats = VL_b32 + (kPadFullVecUB and SUB_BLOCK_M > 8 ? 8u : 0u);
+        constexpr ub_ptr<bfloat16_t> ub_x{SUB_BLOCK_M, BLOCK_H, ub_new_residual.offset(kNumUBNewResidualStages)};
+        constexpr ub_ptr<float> ub_post_mix{kPadFullVecUB ? 1u : SUB_BLOCK_M, kPadFullVecUB ? kPostMixUBFloats : kNumRoutes, ub_x.offset(kNumUBXStages)};
+        constexpr ub_ptr<float> ub_comb_res_mix{SUB_BLOCK_M, kNumRoutes * kNumRoutes, ub_post_mix.offset(kNumUBXStages)};
+        constexpr ub_ptr<float> ub_shifted_prev_mix{kPadFullVecUB ? 1u : SUB_BLOCK_M, kPadFullVecUB ? kShiftedPrevMixUBFloats : kNumRoutes, ub_comb_res_mix.offset(kNumUBXStages)};
+        constexpr ub_ptr<bfloat16_t> ub_post_coeff_matrix{kNumPostMadsPerBlock / kNumSubAIVs * kPostMadM, kNumFP32toBF16Splits * kPostMadK, ub_shifted_prev_mix.offset(kNumL1CoeffStages)};
+        constexpr ub_ptr<bfloat16_t> ub_x_nz{BLOCK_H / kPostFracK, (SUB_BLOCK_M + 1) * kPostFracK, ub_post_coeff_matrix.offset(kNumUBPostCoeffStages)};
 
-        // Chunk square sums for Mix and Norm; one ID protects all resident M blocks
+        // PreApply buffers and stages (under kResidentY, staging ub_y_bf16 is omitted; resident Y lives after main scratch)
+        constexpr uint32_t kNumUBYBF16Stages = 2;
+        constexpr ub_ptr<bfloat16_t> ub_y_bf16{SUB_BLOCK_M, BLOCK_H, ub_x_nz.offset(kNumUBXNZStages)};
+        constexpr uint32_t kUBNewResNZBase = kResidentY ? ub_x_nz.offset(kNumUBXNZStages) : ub_y_bf16.offset(kNumUBYBF16Stages);
+
+        // Prenorm buffers; reserve +1 fractal column per stage for SUB_BLOCK_M==12 so stage 0 tail load stays isolated
+        constexpr uint32_t kNumUBNewResidualNZStages = 2;
+        constexpr ub_ptr<float> ub_new_residual_nz{BLOCK_K / FRAC_K + (kPadFullVecUB and SUB_BLOCK_M == 12 ? 1u : 0u), (SUB_BLOCK_M + 1) * FRAC_K, kUBNewResNZBase};
+
+        // Chunk square sums for Mix and Norm; pad 128B after NZ when SUB_BLOCK_M%8!=0 so 64-lane tail load stays isolated
         constexpr uint32_t kNumUBSqrSumStages = 1;
-        constexpr ub_ptr<float> ub_hc_sqr_sum{1, VL_b32, ub_new_residual_nz.offset(kNumUBNewResidualNZStages)};
-        constexpr ub_ptr<float> ub_rms_sqr_sum{1, VL_b32, ub_hc_sqr_sum.offset(kNumPrenormL0CStages)};
+        constexpr uint32_t kUBNewResNZTailPadBytes = SUB_BLOCK_M % 8 == 0 ? 0u : 128u;
+        constexpr uint32_t kMainScratchEnd = aligned(ub_new_residual_nz.offset(kNumUBNewResidualNZStages) + kUBNewResNZTailPadBytes, sizeof(vector_float));
+        constexpr ub_ptr<float> ub_hc_sqr_sum{1, kSqrSumUBFloats, kResidentY ? kMainScratchEnd : (ub_new_residual_nz.offset(kNumUBNewResidualNZStages) + kUBNewResNZTailPadBytes)};
+        constexpr ub_ptr<float> ub_rms_sqr_sum{1, kSqrSumUBFloats, ub_hc_sqr_sum.offset(kNumPrenormL0CStages)};
+
+        // Resident Y and split RMSNorm weight live strictly outside [0, kMainScratchEnd) so epilogue reuses main scratch race-free
+        constexpr uint32_t kYUBStrideH = kResidentY ? aligned(kHiddenPerSplit, 2 * BLOCK_H) : BLOCK_H;
+        constexpr ub_ptr<bfloat16_t> ub_y_bf16_res{SUB_BLOCK_M, kYUBStrideH, ub_rms_sqr_sum.offset(kNumPrenormL0CStages)};
+        constexpr ub_ptr<bfloat16_t> ub_rmsnorm_weight_res{1, kYUBStrideH, ub_y_bf16_res.offset(kResidentY ? kNumPrenormL0CStages : 0u)};
+        constexpr uint32_t kPersistentUBEnd = aligned(kResidentY ? ub_rmsnorm_weight_res.offset(1) : ub_rms_sqr_sum.offset(kNumPrenormL0CStages), sizeof(vector_float));
+
+        // Resident NormQuant scratch aliases [0, kMainScratchEnd) only after FFTS flag 2 drains main-loop MTE3
+        // Keep ub_res_rms row stride at VL_b32 so full-vector asc_loadalign never crosses logical slot boundaries
+        constexpr uint32_t kNumResNQStages = 2;
+        constexpr ub_ptr<float8_e4m3_t> ub_res_fp8{SUB_BLOCK_M, kYUBStrideH, 0};
+        constexpr ub_ptr<uint16_t> ub_res_sf{SUB_BLOCK_M, aligned(kYUBStrideH / MX_SF_DIVISOR, kDataBlockBytes / sizeof(uint16_t)), ub_res_fp8.offset(kNumResNQStages)};
+        constexpr ub_ptr<float> ub_res_rms{kNumKSplits, kResidentY ? VL_b32 : aligned(SUB_BLOCK_M, kDataBlockBytes / sizeof(float)), ub_res_sf.offset(kNumResNQStages)};
+        constexpr ub_ptr<uint16_t> ub_res_amax{kYUBStrideH / (2 * BLOCK_H) > 0 ? (kYUBStrideH / (2 * BLOCK_H)) : 1u, SUB_BLOCK_M * (kDataBlockBytes / sizeof(uint16_t)), ub_res_rms.offset(kNumResNQStages)};
+        static_assert(not kPadFullVecUB or ((SUB_BLOCK_M / kNumTokensPerPostMad - 1) * kNumTokensPerPostMad * kNumRoutes + VL_b32) * sizeof(float) <= ub_post_mix.size_per_stage());
+        static_assert(not kPadFullVecUB or VL_b32 * sizeof(float) <= ub_shifted_prev_mix.size_per_stage());
+        static_assert(not kPadFullVecUB or (((BLOCK_K / FRAC_K - 1) * (SUB_BLOCK_M + 1) * FRAC_K + (SUB_BLOCK_M > 8 ? 8u : 0u) * FRAC_K + VL_b32) * sizeof(float) <= ub_new_residual_nz.size_per_stage()));
+        static_assert(not kPadFullVecUB or ((SUB_BLOCK_M > 8 ? 8u : 0u) + VL_b32) * sizeof(float) <= ub_hc_sqr_sum.size_per_stage());
+        static_assert(not kPadFullVecUB or ((SUB_BLOCK_M > 8 ? 8u : 0u) + VL_b32) * sizeof(float) <= ub_rms_sqr_sum.size_per_stage());
+        static_assert(ub_hc_sqr_sum.size_per_stage() % kDataBlockBytes == 0 and ub_hc_sqr_sum.size_per_stage() >= SUB_BLOCK_M * sizeof(float));
+        static_assert(ub_rms_sqr_sum.size_per_stage() % kDataBlockBytes == 0 and ub_rms_sqr_sum.size_per_stage() >= SUB_BLOCK_M * sizeof(float));
+        static_assert(not kResidentY or ((kNumKSplits - 1) * ub_res_rms.shape_n + VL_b32) * sizeof(float) <= ub_res_rms.size_per_stage());
+        static_assert(not kResidentY or ub_res_amax.offset(1) <= kMainScratchEnd);
 
         // Local buffer IDs
         constexpr uint32_t kUBXBufOffset = 0;
@@ -467,29 +525,42 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         constexpr uint32_t kUBEndOffset = ub_rms_sqr_sum.offset(kNumPrenormL0CStages);
         constexpr uint32_t kBufEndOffset = kUBSqrSumBufOffset + kNumUBSqrSumStages;
 
+        // Resident NormQuant buffer IDs (distinct from main-loop IDs, total 24 <= 32)
+        constexpr uint32_t kResWeightBufOffset = kBufEndOffset;
+        constexpr uint32_t kResRMSBufOffset = kResWeightBufOffset + 1;
+        constexpr uint32_t kResFP8BufOffset = kResRMSBufOffset + kNumResNQStages;
+        constexpr uint32_t kResSFBufOffset = kResFP8BufOffset + kNumResNQStages;
+        constexpr uint32_t kResBF16BufOffset = kResSFBufOffset + kNumResNQStages;
+        constexpr uint32_t kResBufEndOffset = kResBF16BufOffset + kNumResNQStages;
+
         // Storage and synchronization constraints
         // Keep the derived coefficient stages rotating evenly across L1 X wraparound
         static_assert(kNumL1XStages % kNumUBPostCoeffStages == 0);
-        static_assert(kUBEndOffset <= UBSizeBytes and kBufEndOffset <= 32);
+        static_assert(kPersistentUBEnd <= UBSizeBytes and (kResidentY ? kResBufEndOffset : kBufEndOffset) <= 32);
 
         constexpr uint32_t kNumMainStepsBeforeNorm = 4;
         constexpr uint32_t kSqrSumMStride = kNumAICoresPerSplit * BLOCK_M;
-        constexpr uint32_t kSqrSumGMStride = get_sqr_sum_m_stride_bytes<kNumKSplits, kSqrSumMStride>();
+        constexpr uint32_t kSqrSumGMStride = get_sqr_sum_m_stride_bytes<kNumKSplits, kSqrSumMStride, kWSBlockM>();
 
         // RMS groups contain whole producer stores and whole epilogue tasks
-        constexpr uint32_t kRMSSqrSumBlockM = kEpilogueBlockM > SUB_BLOCK_M ? kEpilogueBlockM : SUB_BLOCK_M;
-        static_assert(kRMSSqrSumBlockM % SUB_BLOCK_M == 0 and kRMSSqrSumBlockM % kEpilogueBlockM == 0 and kSqrSumMStride % kRMSSqrSumBlockM == 0);
+        constexpr uint32_t kRMSSqrSumBlockM = kResidentY ? SUB_BLOCK_M : (BLOCK_M == 24 ? 24u : (kEpilogueBlockM > SUB_BLOCK_M ? kEpilogueBlockM : SUB_BLOCK_M));
+        static_assert(kRMSSqrSumBlockM % SUB_BLOCK_M == 0 and (kResidentY or kRMSSqrSumBlockM % kEpilogueBlockM == 0) and kSqrSumMStride % kRMSSqrSumBlockM == 0);
         static_assert(not kSplitNormQuant or (kStoreBF16 and kStoreFP8));
         // Place epilogue storage and buffer IDs after the main AIV workspace
         constexpr uint32_t kNormQuantBudgetPerMainStep = SUB_BLOCK_M * BLOCK_H;
+        constexpr uint32_t kLegacyNQBlockM = kResidentY ? 8u : kEpilogueBlockM;
+        constexpr uint32_t kLegacyNQBlockH = kResidentY ? 1024u : NORM_BLOCK_H;
         using NormQuant = NormQuantEpilogue<
-            SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
-            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant>;
+            SHAPE_H, kLegacyNQBlockM, kLegacyNQBlockH, BLOCK_H, kNumKSplits, kResidentY ? 0u : kUBEndOffset,
+            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant,
+            kPreloadRMSWeight, kFusedPipeNQ>;
+        constexpr uint32_t kMixUBOffset = kResidentY ? kPersistentUBEnd : aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float));
         using Mix = MixEpilogue<
-            SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits,
-            kNumAIVCores, aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float))>;
-        static_assert(kNumMBlocksPerChunk * BLOCK_M % (kNumAIVCores * kEpilogueBlockM) == 0);
+            SHAPE_H, kNumHCOutputs, kMixBlockM, kNumRoutes, kNumKSplits,
+            kNumAIVCores, kMixUBOffset, kWSBlockM, kFastMixReg>;
+        static_assert(kMixOnTailAIVs or kNumMBlocksPerChunk * BLOCK_M % (kNumAIVCores * kEpilogueBlockM) == 0);
         constexpr uint32_t kNumEpilogueMBlocksPerChunk = kNumMBlocksPerChunk * BLOCK_M / kEpilogueBlockM;
+        constexpr uint32_t kNumMixMBlocksPerChunk = kNumMBlocksPerChunk * BLOCK_M / kMixBlockM;
 
         // AIV identity and sub-block position
         const uint32_t sub_idx = asc_get_sub_block_id();
@@ -513,7 +584,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         uint32_t chunk_stage_idx = 0;
         using Epilogue = MegaHCEpilogue<
             NormQuant, Mix, NORM_BLOCK_H, kNumEpilogueMBlocksPerChunk,
-            kFFTSChunkFlagOffset, kNumChunkStages, kNormQuantBudgetPerMainStep>;
+            kFFTSChunkFlagOffset, kNumChunkStages, kNormQuantBudgetPerMainStep, kNumMixMBlocksPerChunk>;
         const uint32_t mix_aiv_idx = kMixOnTailAIVs ? kNumAIVCores - 1 - aiv_idx : aiv_idx;
         Epilogue epilogue{NormQuant{norm_args, shape_m, aiv_idx, gm_rms_sqr_sum},
                           Mix{mix_args, shape_m, mix_aiv_idx, gm_prenorm, gm_sqr_sum}};
@@ -537,16 +608,18 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             copy_gm_to_ub(ub_x[stage_idx].ptr(), gm_layer_input.index(sub_m_idx, h_idx).ptr(), sub_actual_m,
                           BLOCK_H, SHAPE_H * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
             if (h_idx == h_begin_idx) {
+                const uint32_t m_block_base_idx = m_block_idx / kNumMBlocksPerChunk * kNumMBlocksPerChunk;
+                const uint32_t m_block_idx_in_core = (m_block_idx - m_block_base_idx - core_idx_in_k_split) / kNumAICoresPerSplit;
                 copy_gm_to_ub(ub_post_mix[stage_idx].ptr(), gm_post_mix.index(sub_m_idx, 0).ptr(), 1,
                               sub_actual_m * kNumRoutes, sub_actual_m * kNumRoutes * sizeof(float),
                               asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 copy_gm_to_ub(ub_comb_res_mix[stage_idx].ptr(), gm_comb_res_mix.batch(sub_m_idx).ptr(), 1,
                               sub_actual_m * kNumRoutes * kNumRoutes,
                               sub_actual_m * kNumRoutes * kNumRoutes * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                copy_gm_to_ub(ub_shifted_prev_mix[m_block_idx_in_core].ptr(), gm_shifted_prev_mix.index(sub_m_idx, 0).ptr(), 1,
+                              sub_actual_m * kNumRoutes, sub_actual_m * kNumRoutes * sizeof(float),
+                              asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             }
-            copy_gm_to_ub(ub_shifted_prev_mix[stage_idx].ptr(), gm_shifted_prev_mix.index(sub_m_idx, 0).ptr(), 1,
-                          sub_actual_m * kNumRoutes, sub_actual_m * kNumRoutes * sizeof(float),
-                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
 
             asc_unlock(PIPE_MTE2, kUBXBufOffset + stage_idx);
         };
@@ -648,7 +721,7 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
                 const auto ub_new_residual_stage = ub_new_residual[ub_new_residual_stage_idx];
                 const auto ub_new_residual_nz_stage = ub_new_residual_nz[ub_new_residual_nz_stage_idx];
                 const auto ub_y_bf16_stage = ub_y_bf16[ub_y_bf16_stage_idx];
-                const auto ub_shifted_prev_mix_stage = ub_shifted_prev_mix[ub_x_stage_idx];
+                const auto ub_shifted_prev_mix_stage = ub_shifted_prev_mix[m_block_idx_in_core];
 
                 // Receive Post outputs and cast them to FP32 NZ
                 asc_lock(PIPE_V, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
@@ -668,41 +741,66 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
                             min(aligned(sub_actual_m - sub_m_begin, kNumTokensPerPostMad), kPostVFBlockM));
                 }
                 asc_unlock(PIPE_V, kUBNewResidualNZBufOffset + ub_new_residual_nz_stage_idx);
+                if constexpr (kEarlyStoreNewResidual)
+                    asc_unlock(PIPE_V, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
 
                 // Copy NZ to L1 and notify Prenorm
                 asc_lock(PIPE_MTE3, kUBNewResidualNZBufOffset + ub_new_residual_nz_stage_idx);
                 wait_intra_block(PIPE_MTE3, sub_idx, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
                 asc_copy_ub2l1(l1_new_residual[l1_new_residual_stage_idx].ptr() + sub_m_offset * FRAC_K,
-                               ub_new_residual_nz_stage.ptr(), BLOCK_K / FRAC_K, SUB_BLOCK_M, 1, SUB_BLOCK_M);
+                               ub_new_residual_nz_stage.ptr(), BLOCK_K / FRAC_K, SUB_BLOCK_M, 1, PADDED_BLOCK_M - SUB_BLOCK_M);
                 set_intra_block(PIPE_MTE3, sub_idx, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
                 asc_unlock(PIPE_MTE3, kUBNewResidualNZBufOffset + ub_new_residual_nz_stage_idx);
+
+                if constexpr (kEarlyStoreNewResidual) {
+                    // Store new residual immediately so MTE3 overlaps PreApply on PIPE_V and releases UB to AIC FIX early
+                    asc_lock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
+                    copy_ub_to_gm(norm_args.new_residual.index(sub_m_idx, h_idx).ptr(),
+                                  ub_new_residual_stage.ptr(), sub_actual_m * kNumRoutes, BLOCK_H,
+                                  SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                    asc_unlock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
+                    set_intra_block(PIPE_MTE3, sub_idx, kIntraUBNewResidualFlagOffset + ub_new_residual_stage_idx);
+                }
 
                 // Acquire square sums at the chunk's first V write
                 if (h_idx == h_begin_idx and m_block_idx_in_core == 0)
                     asc_lock(PIPE_V, kUBSqrSumBufOffset);
 
-                // PreApply and square sums; V ordering protects NZ reads from the next V overwrite
-                asc_lock(PIPE_V, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
-                vf_preapply_sqr_sum_from_nz<SUB_BLOCK_M, BLOCK_H, kNumRoutes>(
-                    ub_new_residual_nz_stage.ptr(), ub_hc_sqr_sum[m_block_idx_in_core].ptr(),
-                    ub_shifted_prev_mix_stage.ptr(), ub_y_bf16_stage.ptr(),
-                    ub_rms_sqr_sum[m_block_idx_in_core].ptr(), sub_actual_m, h_idx == h_begin_idx);
-                asc_unlock(PIPE_V, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
-                // Release the X/coeff stage held by prepare_x_coeff_ub2l1
-                asc_unlock(PIPE_V, kUBXBufOffset + ub_x_stage_idx);
-                asc_unlock(PIPE_V, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
+                // PreApply and square sums; under kResidentY write directly into persistent UB [m_local][row][h_local]
+                if constexpr (kResidentY) {
+                    vf_preapply_sqr_sum_from_nz_strided<SUB_BLOCK_M, BLOCK_H, kNumRoutes, kYUBStrideH>(
+                        ub_new_residual_nz_stage.ptr(), ub_hc_sqr_sum[m_block_idx_in_core].ptr(),
+                        ub_shifted_prev_mix_stage.ptr(), ub_y_bf16_res[m_block_idx_in_core].ptr() + (h_idx - h_begin_idx),
+                        ub_rms_sqr_sum[m_block_idx_in_core].ptr(), sub_actual_m, h_idx == h_begin_idx);
+                    asc_unlock(PIPE_V, kUBXBufOffset + ub_x_stage_idx);
+                } else {
+                    asc_lock(PIPE_V, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
+                    vf_preapply_sqr_sum_from_nz<SUB_BLOCK_M, BLOCK_H, kNumRoutes>(
+                        ub_new_residual_nz_stage.ptr(), ub_hc_sqr_sum[m_block_idx_in_core].ptr(),
+                        ub_shifted_prev_mix_stage.ptr(), ub_y_bf16_stage.ptr(),
+                        ub_rms_sqr_sum[m_block_idx_in_core].ptr(), sub_actual_m, h_idx == h_begin_idx);
+                    asc_unlock(PIPE_V, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
+                    // Release the X/coeff stage held by prepare_x_coeff_ub2l1
+                    asc_unlock(PIPE_V, kUBXBufOffset + ub_x_stage_idx);
+                    if constexpr (not kEarlyStoreNewResidual)
+                        asc_unlock(PIPE_V, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
 
-                // Store new residual and intermediate BF16 Y
-                asc_lock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
-                copy_ub_to_gm(norm_args.new_residual.index(sub_m_idx, h_idx).ptr(),
-                              ub_new_residual_stage.ptr(), sub_actual_m * kNumRoutes, BLOCK_H,
-                              SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                asc_lock(PIPE_MTE3, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
-                copy_ub_to_gm(norm_args.y_bf16.index(sub_m_idx, h_idx).ptr(), ub_y_bf16_stage.ptr(),
-                              sub_actual_m, BLOCK_H, SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
-                asc_unlock(PIPE_MTE3, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
-                asc_unlock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
-                set_intra_block(PIPE_MTE3, sub_idx, kIntraUBNewResidualFlagOffset + ub_new_residual_stage_idx);
+                    // Store new residual (when late) and intermediate BF16 Y
+                    if constexpr (not kEarlyStoreNewResidual) {
+                        asc_lock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
+                        copy_ub_to_gm(norm_args.new_residual.index(sub_m_idx, h_idx).ptr(),
+                                      ub_new_residual_stage.ptr(), sub_actual_m * kNumRoutes, BLOCK_H,
+                                      SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                    }
+                    asc_lock(PIPE_MTE3, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
+                    copy_ub_to_gm(norm_args.y_bf16.index(sub_m_idx, h_idx).ptr(), ub_y_bf16_stage.ptr(),
+                                  sub_actual_m, BLOCK_H, SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    asc_unlock(PIPE_MTE3, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
+                    if constexpr (not kEarlyStoreNewResidual) {
+                        asc_unlock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
+                        set_intra_block(PIPE_MTE3, sub_idx, kIntraUBNewResidualFlagOffset + ub_new_residual_stage_idx);
+                    }
+                }
             }
 
             // Advance stages for every block, including empty AIV subblocks
@@ -713,6 +811,22 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             ub_y_bf16_stage_idx = (ub_y_bf16_stage_idx + 1) % kNumUBYBF16Stages;
         };
 
+        const uint32_t res_m_local_count = core_idx_in_k_split < num_m_blocks
+            ? ceil_div(num_m_blocks - core_idx_in_k_split, kNumAICoresPerSplit) : 0;
+        if constexpr (kResidentY) {
+            if (res_m_local_count > 0) {
+                if constexpr (kYUBStrideH > kHiddenPerSplit) {
+                    asc_lock(PIPE_V, kResWeightBufOffset);
+                    vf_zero_res_y_pad<kNumPrenormL0CStages * SUB_BLOCK_M, kHiddenPerSplit, kYUBStrideH>(
+                        ub_y_bf16_res.ptr(), ub_rmsnorm_weight_res.ptr());
+                    asc_unlock(PIPE_V, kResWeightBufOffset);
+                }
+                asc_lock(PIPE_MTE2, kResWeightBufOffset);
+                copy_gm_to_ub(ub_rmsnorm_weight_res.ptr(), norm_args.weight.ptr() + h_begin_idx, 1,
+                              kHiddenPerSplit, kHiddenPerSplit * sizeof(bfloat16_t), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                asc_unlock(PIPE_MTE2, kResWeightBufOffset);
+            }
+        }
         for (uint32_t stage_idx = 0; stage_idx < kNumUBXStages; ++ stage_idx)
             prefetch_x_coeff_gm2ub(prefetch_x_m_block_idx, prefetch_x_h_idx);
         epilogue.initialize();
@@ -752,13 +866,17 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             const uint32_t sub_m_idx = m_block_begin_idx * BLOCK_M + sub_m_offset;
             const uint32_t num_sqr_sum_m_blocks = sub_m_idx < shape_m ?
                 min(num_m_blocks_in_core, ceil_div(shape_m - sub_m_idx, kSqrSumMStride)) : 0;
+            constexpr bool kRmsFirst = kResidentY or ((BLOCK_M == 24 or (BLOCK_M == 16 and kUnlockBM16FN3Rms)) and kFullMBlocks and kMixOnTailAIVs and
+                SHAPE_K == 20480 and kIsSFRowMajor and kStoreBF16 and kStoreFP8 and kSplitNormQuant);
             if (num_sqr_sum_m_blocks > 0) {
                 asc_unlock(PIPE_V, kUBSqrSumBufOffset);
                 asc_lock(PIPE_MTE3, kUBSqrSumBufOffset);
-                const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M>(sub_m_idx, k_split_idx);
-                asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
-                                     SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                     kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());
+                if constexpr (not kRmsFirst) {
+                    const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M, kWSBlockM>(sub_m_idx, k_split_idx);
+                    asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
+                                         SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                         kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());
+                }
                 const uint64_t rms_workspace_m_idx =
                     sub_m_idx / kRMSSqrSumBlockM * kRMSSqrSumBlockM * kNumKSplits + k_split_idx * kRMSSqrSumBlockM + sub_m_idx % kRMSSqrSumBlockM;
                 asc_copy_ub2gm_align(gm_rms_sqr_sum.index(rms_workspace_m_idx, 0).ptr(), ub_rms_sqr_sum.ptr(), num_sqr_sum_m_blocks,
@@ -769,6 +887,16 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
             // Norm needs only AIV Y/statistics; final Prenorm FIX can overlap its drain
             if (m_block_base_idx + kNumMBlocksPerChunk >= num_m_blocks)
                 asc_sync_inter_arrive(PIPE_MTE3, kFFTSChunkFlagOffset + kNumChunkStages);
+
+            // Mix consumes HC after the chunk flag. Keep the statistics buffer locked.
+            if constexpr (kRmsFirst) {
+                if (num_sqr_sum_m_blocks > 0) {
+                    const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, SUB_BLOCK_M, kWSBlockM>(sub_m_idx, k_split_idx);
+                    asc_copy_ub2gm_align(gm_sqr_sum.index(workspace_m_idx, 0).ptr(), ub_hc_sqr_sum.ptr(), num_sqr_sum_m_blocks,
+                                         SUB_BLOCK_M * sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                         kSqrSumGMStride, ub_hc_sqr_sum.size_per_stage());
+                }
+            }
 
             // Join local FIX completion before publishing this chunk's GEMM and statistics
             asc_sync_intra_wait(PIPE_MTE3, kIntraPrenormFlagOffset + chunk_stage_idx);
@@ -783,8 +911,91 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(KernelArgs) {
         }
 
         // Admit the final chunk and finish all remaining epilogue work
-        epilogue.drain_steps();
-        epilogue.drain_flags();
+        if constexpr (kResidentY) {
+            // Wait for all AIVs to publish rms_sqr_sum (also drains main-loop MTE3 before reusing [0, kMainScratchEnd))
+            asc_sync_inter_wait(PIPE_MTE2, kFFTSChunkFlagOffset + kNumChunkStages);
+            const auto load_res_rms = [&](uint32_t m_local) __aicore__ {
+                const uint32_t stage = m_local % kNumResNQStages;
+                const uint32_t m_idx = (core_idx_in_k_split + m_local * kNumAICoresPerSplit) * BLOCK_M + sub_m_offset;
+                const uint64_t workspace_m_idx = (m_idx / kRMSSqrSumBlockM) * kRMSSqrSumBlockM * kNumKSplits + m_idx % kRMSSqrSumBlockM;
+                asc_lock(PIPE_MTE2, kResRMSBufOffset + stage);
+                asc_copy_gm2ub_align(ub_res_rms[stage].ptr(), gm_rms_sqr_sum.index(workspace_m_idx, 0).ptr(),
+                                     kNumKSplits, SUB_BLOCK_M * sizeof(float), 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                     kRMSSqrSumBlockM * sizeof(float), ub_res_rms.shape_n * sizeof(float));
+                asc_unlock(PIPE_MTE2, kResRMSBufOffset + stage);
+            };
+            const gm_ptr<uint16_t, Major::K> gm_y_sf_row(norm_args.y_sf_stride, norm_args.y_sf.addr);
+            constexpr uint32_t kNumValidSFPairs = kHiddenPerSplit / MX_SF_DIVISOR;
+            for (uint32_t m_local = 0; m_local < min(res_m_local_count, kNumResNQStages); ++ m_local)
+                load_res_rms(m_local);
+            for (uint32_t m_local = 0; m_local < res_m_local_count; ++ m_local) {
+                const uint32_t stage = m_local % kNumResNQStages;
+                const uint32_t sub_m_idx = (core_idx_in_k_split + m_local * kNumAICoresPerSplit) * BLOCK_M + sub_m_offset;
+
+                asc_lock(PIPE_V, kResRMSBufOffset + stage);
+                vf_reduce_rmsnorm_scale<SHAPE_H, SUB_BLOCK_M, kNumKSplits, ub_res_rms.shape_n>(
+                    ub_res_rms[stage].ptr(), norm_args.eps, norm_args.scale);
+                asc_unlock(PIPE_V, kResRMSBufOffset + stage);
+
+                asc_lock(PIPE_V, kResRMSBufOffset + stage);
+                asc_lock(PIPE_V, kResWeightBufOffset);
+                asc_lock(PIPE_V, kResFP8BufOffset + stage);
+                asc_lock(PIPE_V, kResSFBufOffset + stage);
+                asc_lock(PIPE_V, kResBF16BufOffset + stage);
+
+                vf_norm_quant_block<
+                    SUB_BLOCK_M, kYUBStrideH, BLOCK_H, 1u, true, ub_res_sf.shape_n,
+                    /*kNormalize=*/true, /*kPrepareQuant=*/false, /*kApplyQuant=*/false>(
+                    ub_y_bf16_res[m_local].ptr(), ub_res_rms[stage].ptr(), ub_rmsnorm_weight_res.ptr(),
+                    ub_res_fp8[stage].ptr(), ub_res_sf[stage].ptr(), ub_res_amax.ptr());
+                asc_unlock(PIPE_V, kResBF16BufOffset + stage);
+                asc_lock(PIPE_MTE3, kResBF16BufOffset + stage);
+                asc_copy_ub2gm_align(norm_args.y_bf16.index(sub_m_idx, h_begin_idx).ptr(),
+                                     ub_y_bf16_res[m_local].ptr(), SUB_BLOCK_M, kHiddenPerSplit * sizeof(bfloat16_t),
+                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                     SHAPE_H * sizeof(bfloat16_t), kYUBStrideH * sizeof(bfloat16_t));
+                asc_unlock(PIPE_MTE3, kResBF16BufOffset + stage);
+
+                vf_norm_quant_block<
+                    SUB_BLOCK_M, kYUBStrideH, BLOCK_H, 1u, true, ub_res_sf.shape_n,
+                    /*kNormalize=*/false, /*kPrepareQuant=*/true, /*kApplyQuant=*/false>(
+                    ub_y_bf16_res[m_local].ptr(), ub_res_rms[stage].ptr(), ub_rmsnorm_weight_res.ptr(),
+                    ub_res_fp8[stage].ptr(), ub_res_sf[stage].ptr(), ub_res_amax.ptr());
+                asc_unlock(PIPE_V, kResSFBufOffset + stage);
+                asc_lock(PIPE_MTE3, kResSFBufOffset + stage);
+                asc_copy_ub2gm_align(gm_y_sf_row.index(sub_m_idx, h_begin_idx / MX_SF_DIVISOR).ptr(),
+                                     ub_res_sf[stage].ptr(), SUB_BLOCK_M, kNumValidSFPairs * sizeof(uint16_t),
+                                     asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     gm_y_sf_row.stride_outer * sizeof(uint16_t), ub_res_sf.shape_n * sizeof(uint16_t));
+                asc_unlock(PIPE_MTE3, kResSFBufOffset + stage);
+
+                vf_norm_quant_block<
+                    SUB_BLOCK_M, kYUBStrideH, BLOCK_H, 1u, true, ub_res_sf.shape_n,
+                    /*kNormalize=*/false, /*kPrepareQuant=*/false, /*kApplyQuant=*/true>(
+                    ub_y_bf16_res[m_local].ptr(), ub_res_rms[stage].ptr(), ub_rmsnorm_weight_res.ptr(),
+                    ub_res_fp8[stage].ptr(), ub_res_sf[stage].ptr(), ub_res_amax.ptr());
+                asc_unlock(PIPE_V, kResFP8BufOffset + stage);
+                asc_unlock(PIPE_V, kResWeightBufOffset);
+                asc_unlock(PIPE_V, kResRMSBufOffset + stage);
+                if (m_local + kNumResNQStages < res_m_local_count)
+                    load_res_rms(m_local + kNumResNQStages);
+
+                asc_lock(PIPE_MTE3, kResFP8BufOffset + stage);
+                asc_copy_ub2gm_align(norm_args.y_fp8.index(sub_m_idx, h_begin_idx).ptr(),
+                                     ub_res_fp8[stage].ptr(), SUB_BLOCK_M, kHiddenPerSplit,
+                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                     SHAPE_H, kYUBStrideH);
+                asc_unlock(PIPE_MTE3, kResFP8BufOffset + stage);
+            }
+            // Mix uses disjoint UB [kPersistentUBEnd, ...) and overlaps final NormQuant MTE3 stores
+            asc_sync_inter_wait(PIPE_MTE2, kFFTSChunkFlagOffset);
+            epilogue.mix.prepare(kNumMixMBlocksPerChunk);
+            epilogue.mix.drain();
+            epilogue.mix.drain_flags();
+        } else {
+            epilogue.drain_steps();
+            epilogue.drain_flags();
+        }
     }
     asc_set_atomic_none();
 }

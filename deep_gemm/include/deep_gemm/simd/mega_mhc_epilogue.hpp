@@ -310,6 +310,166 @@ __simd_vf__ inline void vf_process_mix_coeff(__ubuf__ float* ub_prenorm, __ubuf_
         ub_comb_logits, ub_comb, sinkhorn_eps, num_sinkhorn_iters);
 }
 
+// One row/column normalization + XOR transpose turn for packed Sinkhorn (v[j][4*t+r] = C[t, r, r^j])
+// Uses direct per-element division matching mix_sinkhorn so both/bf16/fp8 modes share identical arithmetic.
+template <bool kFirstRow>
+__simd_callee__ inline void mix_sinkhorn_packed_reg_turn(
+    vector_float (&v)[4], float sinkhorn_eps,
+    vector_uint32_t swap1_idx, vector_uint32_t swap2_idx, vector_uint32_t swap3_idx,
+    vector_bool g_mask) {
+    vector_float s01, s23, den;
+    asc_add(s01, v[0], v[1], g_mask);
+    asc_add(s23, v[2], v[3], g_mask);
+    asc_add(den, s01, s23, g_mask);
+    if constexpr (not kFirstRow)
+        asc_add_scalar(den, den, sinkhorn_eps, g_mask);
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; ++ j) {
+        asc_div(v[j], v[j], den, g_mask);
+        if constexpr (kFirstRow)
+            asc_add_scalar(v[j], v[j], sinkhorn_eps, g_mask);
+    }
+    vector_float t1, t2, t3;
+    asc_gather(t1, v[1], swap1_idx);
+    asc_gather(t2, v[2], swap2_idx);
+    asc_gather(t3, v[3], swap3_idx);
+    v[1] = t1;
+    v[2] = t2;
+    v[3] = t3;
+}
+
+// H7 fused register-pass Mix + XOR-packed direct-div Sinkhorn (zero ub_comb_logits, zero VST_VLD)
+template <uint32_t SHAPE_H, uint32_t SHAPE_N, uint32_t BLOCK_M, uint32_t kNumRoutes>
+__simd_vf__ inline void vf_process_mix_coeff_packed_reg(__ubuf__ float* ub_prenorm, __ubuf__ float* ub_hc_sqr_sum,
+                                                        __ubuf__ float* ub_scales, __ubuf__ float* ub_bases,
+                                                        __ubuf__ float* ub_pre, __ubuf__ float* ub_post,
+                                                        __ubuf__ float* ub_comb,
+                                                        float hc_norm_eps, float hc_pre_eps, float hc_post_scale,
+                                                        float sinkhorn_eps, uint32_t num_sinkhorn_iters) {
+    constexpr uint32_t VL_b32 = sizeof(vector_float) / sizeof(float);
+    static_assert(kNumRoutes == 4 and (BLOCK_M == 8 or BLOCK_M == 16));
+    static_assert(SHAPE_N == 2 * kNumRoutes + kNumRoutes * kNumRoutes);
+    constexpr uint32_t kNumLanes = BLOCK_M * kNumRoutes;
+
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    uint32_t actual_m = BLOCK_M;
+    uint32_t num_coeffs = kNumLanes;
+    const auto m_mask_b32 = asc_update_mask_b32(actual_m);
+    const auto coeff_mask_b32 = (kNumLanes == VL_b32) ? mask_b32 : asc_update_mask_b32(num_coeffs);
+
+    vector_float one, zero, inverse_hc_width, hc_rms_scale_all, bases_all;
+    asc_duplicate_scalar(one, 1.0f, mask_b32);
+    asc_duplicate_scalar(zero, 0.0f, mask_b32);
+    asc_duplicate_scalar(inverse_hc_width, 1.0f / float(kNumRoutes * SHAPE_H), mask_b32);
+
+    asc_loadalign(hc_rms_scale_all, ub_hc_sqr_sum);
+    asc_mul(hc_rms_scale_all, hc_rms_scale_all, inverse_hc_width, m_mask_b32);
+    asc_add_scalar(hc_rms_scale_all, hc_rms_scale_all, hc_norm_eps, m_mask_b32);
+    asc_sqrt(hc_rms_scale_all, hc_rms_scale_all, m_mask_b32);
+    asc_div(hc_rms_scale_all, one, hc_rms_scale_all, m_mask_b32);
+
+    asc_loadalign(bases_all, ub_bases);
+    vector_int32_t lane_idx, route_index_mask, route_idx, m_idx, prenorm_m_offset;
+    asc_arange(lane_idx, 0);
+    asc_duplicate_scalar(route_index_mask, int32_t(kNumRoutes - 1), mask_b32);
+    asc_and(route_idx, lane_idx, route_index_mask, mask_b32);
+    asc_shiftright_scalar(m_idx, lane_idx, __builtin_ctz(kNumRoutes), mask_b32);
+    asc_mul_scalar(prenorm_m_offset, m_idx, int32_t(SHAPE_N), mask_b32);
+
+    vector_int32_t pre_idx, post_idx, post_base_idx;
+    vector_float hc_rms_scale, pre_scale, post_scale, pre_base, post_base, pre_value, post_value;
+    asc_add(pre_idx, prenorm_m_offset, route_idx, mask_b32);
+    asc_add_scalar(post_idx, pre_idx, int32_t(kNumRoutes), mask_b32);
+    asc_gather(hc_rms_scale, hc_rms_scale_all, reinterpret_cast<vector_uint32_t&>(m_idx));
+    asc_gather(pre_value, ub_prenorm, reinterpret_cast<vector_uint32_t&>(pre_idx), coeff_mask_b32);
+    asc_gather(post_value, ub_prenorm, reinterpret_cast<vector_uint32_t&>(post_idx), coeff_mask_b32);
+    asc_loadalign_brc_elem(pre_scale, ub_scales);
+    asc_loadalign_brc_elem(post_scale, ub_scales + 1);
+    asc_gather(pre_base, bases_all, reinterpret_cast<vector_uint32_t&>(route_idx));
+    asc_add_scalar(post_base_idx, route_idx, int32_t(kNumRoutes), mask_b32);
+    asc_gather(post_base, bases_all, reinterpret_cast<vector_uint32_t&>(post_base_idx));
+
+    mix_logits(pre_value, hc_rms_scale, pre_scale, pre_base, coeff_mask_b32);
+    mix_logits(post_value, hc_rms_scale, post_scale, post_base, coeff_mask_b32);
+    sigmoid(pre_value, zero, one, coeff_mask_b32);
+    sigmoid(post_value, zero, one, coeff_mask_b32);
+    asc_add_scalar(pre_value, pre_value, hc_pre_eps, coeff_mask_b32);
+    asc_mul_scalar(post_value, post_value, hc_post_scale, coeff_mask_b32);
+    asc_storealign(ub_pre, pre_value, coeff_mask_b32);
+    asc_storealign(ub_post, post_value, coeff_mask_b32);
+
+    vector_float comb_scale;
+    asc_loadalign_brc_elem(comb_scale, ub_scales + 2);
+    vector_int32_t r4, base0, base1, base2, base3, p_idx0, p_idx1, p_idx2, p_idx3;
+    vector_int32_t c1, c2, c3;
+    asc_duplicate_scalar(c1, 1, mask_b32);
+    asc_duplicate_scalar(c2, 2, mask_b32);
+    asc_duplicate_scalar(c3, 3, mask_b32);
+    asc_shiftleft_scalar(r4, route_idx, 2, mask_b32);
+    asc_add(base0, r4, route_idx, mask_b32);
+    asc_add_scalar(base0, base0, int32_t(2 * kNumRoutes), mask_b32);
+    asc_xor(base1, base0, c1, mask_b32);
+    asc_xor(base2, base0, c2, mask_b32);
+    asc_xor(base3, base0, c3, mask_b32);
+    asc_add(p_idx0, prenorm_m_offset, base0, mask_b32);
+    asc_add(p_idx1, prenorm_m_offset, base1, mask_b32);
+    asc_add(p_idx2, prenorm_m_offset, base2, mask_b32);
+    asc_add(p_idx3, prenorm_m_offset, base3, mask_b32);
+
+    vector_float v[4];
+    vector_float cb0, cb1, cb2, cb3;
+    asc_gather(v[0], ub_prenorm, reinterpret_cast<vector_uint32_t&>(p_idx0), coeff_mask_b32);
+    asc_gather(cb0, bases_all, reinterpret_cast<vector_uint32_t&>(base0));
+    mix_logits(v[0], hc_rms_scale, comb_scale, cb0, coeff_mask_b32);
+
+    asc_gather(v[1], ub_prenorm, reinterpret_cast<vector_uint32_t&>(p_idx1), coeff_mask_b32);
+    asc_gather(cb1, bases_all, reinterpret_cast<vector_uint32_t&>(base1));
+    mix_logits(v[1], hc_rms_scale, comb_scale, cb1, coeff_mask_b32);
+
+    asc_gather(v[2], ub_prenorm, reinterpret_cast<vector_uint32_t&>(p_idx2), coeff_mask_b32);
+    asc_gather(cb2, bases_all, reinterpret_cast<vector_uint32_t&>(base2));
+    mix_logits(v[2], hc_rms_scale, comb_scale, cb2, coeff_mask_b32);
+
+    asc_gather(v[3], ub_prenorm, reinterpret_cast<vector_uint32_t&>(p_idx3), coeff_mask_b32);
+    asc_gather(cb3, bases_all, reinterpret_cast<vector_uint32_t&>(base3));
+    mix_logits(v[3], hc_rms_scale, comb_scale, cb3, coeff_mask_b32);
+
+    vector_float m01, m23, row_max;
+    asc_max(m01, v[0], v[1], coeff_mask_b32);
+    asc_max(m23, v[2], v[3], coeff_mask_b32);
+    asc_max(row_max, m01, m23, coeff_mask_b32);
+    #pragma unroll
+    for (uint32_t j = 0; j < 4; ++ j)
+        asc_exp_sub(v[j], v[j], row_max, coeff_mask_b32);
+
+    vector_int32_t sw1, sw2, sw3;
+    asc_xor(sw1, lane_idx, c1, mask_b32);
+    asc_xor(sw2, lane_idx, c2, mask_b32);
+    asc_xor(sw3, lane_idx, c3, mask_b32);
+    auto swap1_idx = reinterpret_cast<vector_uint32_t&>(sw1);
+    auto swap2_idx = reinterpret_cast<vector_uint32_t&>(sw2);
+    auto swap3_idx = reinterpret_cast<vector_uint32_t&>(sw3);
+
+    mix_sinkhorn_packed_reg_turn</*kFirstRow=*/true>(v, sinkhorn_eps, swap1_idx, swap2_idx, swap3_idx, coeff_mask_b32);
+    mix_sinkhorn_packed_reg_turn</*kFirstRow=*/false>(v, sinkhorn_eps, swap1_idx, swap2_idx, swap3_idx, coeff_mask_b32);
+    for (uint32_t iteration_idx = 1; iteration_idx < num_sinkhorn_iters; ++ iteration_idx) {
+        mix_sinkhorn_packed_reg_turn</*kFirstRow=*/false>(v, sinkhorn_eps, swap1_idx, swap2_idx, swap3_idx, coeff_mask_b32);
+        mix_sinkhorn_packed_reg_turn</*kFirstRow=*/false>(v, sinkhorn_eps, swap1_idx, swap2_idx, swap3_idx, coeff_mask_b32);
+    }
+
+    vector_int32_t dst0, dst1, dst2, dst3;
+    asc_shiftleft_scalar(dst0, m_idx, 4, mask_b32);
+    asc_add(dst0, dst0, r4, mask_b32);
+    asc_add(dst0, dst0, route_idx, mask_b32);
+    asc_xor(dst1, dst0, c1, mask_b32);
+    asc_xor(dst2, dst0, c2, mask_b32);
+    asc_xor(dst3, dst0, c3, mask_b32);
+    asc_scatter(ub_comb, v[0], reinterpret_cast<vector_uint32_t&>(dst0), coeff_mask_b32);
+    asc_scatter(ub_comb, v[1], reinterpret_cast<vector_uint32_t&>(dst1), coeff_mask_b32);
+    asc_scatter(ub_comb, v[2], reinterpret_cast<vector_uint32_t&>(dst2), coeff_mask_b32);
+    asc_scatter(ub_comb, v[3], reinterpret_cast<vector_uint32_t&>(dst3), coeff_mask_b32);
+}
+
 // Convert square sums to scale / sqrt(mean square + eps) in registers
 template <uint32_t SHAPE_H>
 __simd_callee__ inline void get_rmsnorm_scale(vector_float& rms_scale, float rmsnorm_eps,
@@ -640,6 +800,124 @@ __simd_vf__ inline void vf_norm_quant_block(__ubuf__ bfloat16_t* y, __ubuf__ flo
                     asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(fp8 + row_idx * BLOCK_H + h_idx), packed, mask_b8);
                 }
             }
+        }
+    }
+}
+
+// Single-pass in-register fused Norm + SF + FP8 Quant (zero norm_y UB reload, zero amax_h UB round-trip, zero VST_VLD).
+// Exact bit-for-bit arithmetic parity with vf_norm_quant_block.
+template <
+    uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
+    uint32_t kSFStride, bool kStoreFP8, uint32_t kSFRowStride
+>
+__simd_vf__ inline void vf_norm_quant_block_fused(__ubuf__ bfloat16_t* y, __ubuf__ float* scale,
+                                                  __ubuf__ bfloat16_t* weight, __ubuf__ float8_e4m3_t* fp8,
+                                                  __ubuf__ uint16_t* sf) {
+    constexpr uint32_t kQuantBlockH = MX_SF_DIVISOR / 2;
+    constexpr uint32_t kNumGroups = 2 * SUB_BLOCK_H / kQuantBlockH;
+    static_assert(kStoreFP8 and kNumGroups == 8);
+    static_assert(BLOCK_H % (2 * SUB_BLOCK_H) == 0);
+    const auto mask_b8 = asc_create_mask_b8(PAT_ALL);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+
+    vector_int16_t lane_idx;
+    asc_arange(lane_idx, int16_t(0));
+    auto unsigned_lane_idx = reinterpret_cast<vector_uint16_t&>(lane_idx);
+    vector_uint16_t abs_mask, inverse_base_idx, row_sf_base_idx;
+    asc_duplicate_scalar(abs_mask, uint16_t(0x7fff), mask_b16);
+    asc_shiftright_scalar(inverse_base_idx, unsigned_lane_idx, uint16_t(__builtin_ctz(kQuantBlockH / 2)), mask_b16);
+    asc_mul_scalar(row_sf_base_idx, unsigned_lane_idx, uint16_t(kSFStride), mask_b16);
+    uint32_t num_row_sf_words = kNumGroups / 2;
+    const auto row_sf_mask_b16 = asc_update_mask_b16(num_row_sf_words);
+
+    constexpr uint16_t kMaxBits = __builtin_bit_cast(uint32_t, 448.0f) >> 16;
+    constexpr uint16_t kOffset = (kMaxBits >> 7) - 127;
+    constexpr uint16_t kBias = 127 - (kMaxBits & 127);
+    constexpr uint16_t kMinExponent = ((__builtin_bit_cast(uint32_t, 1e-4f * (1.0f / 448.0f)) - 1) >> 23) + 1;
+    constexpr uint16_t kMinBits = ((kMinExponent + kOffset) << 7) | (kMaxBits & 127);
+    vector_uint16_t normal_bias, exceptional_bias, bias_254;
+    asc_duplicate_scalar(normal_bias, uint16_t(kBias - (kOffset << 7)), mask_b16);
+    asc_duplicate_scalar(exceptional_bias, uint16_t(127), mask_b16);
+    asc_duplicate_scalar(bias_254, uint16_t(254), mask_b16);
+
+    #pragma unroll 1
+    for (uint32_t h_idx = 0; h_idx < BLOCK_H; h_idx += 2 * SUB_BLOCK_H) {
+        vector_bfloat16_t weight_bf16[2];
+        vector_float weight_fp32[2][2];
+        asc_loadalign_deintlv(weight_bf16[0], weight_bf16[1], weight + h_idx);
+        #pragma unroll
+        for (uint32_t parity_idx = 0; parity_idx < 2; ++ parity_idx) {
+            asc_bfloat162float(weight_fp32[parity_idx][0], weight_bf16[parity_idx], mask_b16);
+            asc_bfloat162float_v2(weight_fp32[parity_idx][1], weight_bf16[parity_idx], mask_b16);
+        }
+        const uint16_t sf_h_offset = uint16_t(h_idx / MX_SF_DIVISOR * kSFStride);
+        #pragma unroll 1
+        for (uint32_t row_idx = 0; row_idx < BLOCK_M; ++ row_idx) {
+            vector_bfloat16_t input_y[2], norm_y[2];
+            vector_float rms_scale;
+            asc_loadalign_brc(rms_scale, scale + row_idx);
+            asc_loadalign_deintlv(input_y[0], input_y[1], y + row_idx * BLOCK_H + h_idx);
+            #pragma unroll
+            for (uint32_t parity_idx = 0; parity_idx < 2; ++ parity_idx) {
+                vector_float lo, hi;
+                vector_bfloat16_t bf16_lo, bf16_hi;
+                asc_bfloat162float(lo, input_y[parity_idx], mask_b16);
+                asc_bfloat162float_v2(hi, input_y[parity_idx], mask_b16);
+                asc_mul(lo, lo, rms_scale, mask_b32);
+                asc_mul(hi, hi, rms_scale, mask_b32);
+                asc_mul(lo, lo, weight_fp32[parity_idx][0], mask_b32);
+                asc_mul(hi, hi, weight_fp32[parity_idx][1], mask_b32);
+                asc_float2bfloat16_rn_sat(bf16_lo, lo, mask_b16);
+                asc_float2bfloat16_rn_sat_v2(bf16_hi, hi, mask_b16);
+                asc_or(reinterpret_cast<vector_uint16_t&>(norm_y[parity_idx]),
+                       reinterpret_cast<vector_uint16_t&>(bf16_lo),
+                       reinterpret_cast<vector_uint16_t&>(bf16_hi), mask_b16);
+            }
+            asc_storealign_intlv(y + row_idx * BLOCK_H + h_idx, norm_y[0], norm_y[1]);
+
+            vector_uint16_t even_abs, odd_abs, group_max;
+            asc_and(even_abs, reinterpret_cast<vector_uint16_t&>(norm_y[0]), abs_mask, mask_b16);
+            asc_and(odd_abs, reinterpret_cast<vector_uint16_t&>(norm_y[1]), abs_mask, mask_b16);
+            asc_max(group_max, even_abs, odd_abs, mask_b16);
+            asc_reduce_max_datablock(group_max, group_max, mask_b16);
+
+            vector_uint16_t exponent, bias, inverse_bits;
+            vector_bool inf_nan;
+            asc_ge_scalar(inf_nan, group_max, uint16_t(0x7f80), mask_b16);
+            asc_select(bias, exceptional_bias, normal_bias, inf_nan);
+            asc_max_scalar(exponent, group_max, kMinBits, mask_b16);
+            asc_add(exponent, exponent, bias, mask_b16);
+            asc_shiftright_scalar(exponent, exponent, uint16_t(7), mask_b16);
+            asc_sub(inverse_bits, bias_254, exponent, mask_b16);
+            asc_shiftleft_scalar(inverse_bits, inverse_bits, uint16_t(7), mask_b16);
+
+            vector_uint8_t packed_sf;
+            vector_uint16_t sf_idx;
+            asc_pack_to_low(packed_sf, exponent);
+            asc_add_scalar(sf_idx, row_sf_base_idx, uint16_t(row_idx * kSFRowStride + sf_h_offset), mask_b16);
+            asc_scatter(sf, reinterpret_cast<vector_uint16_t&>(packed_sf), sf_idx, row_sf_mask_b16);
+
+            vector_bfloat16_t inverse_scale, scaled[2];
+            asc_gather(inverse_scale, reinterpret_cast<vector_bfloat16_t&>(inverse_bits), inverse_base_idx);
+            asc_mul(scaled[0], norm_y[0], inverse_scale, mask_b16);
+            asc_mul(scaled[1], norm_y[1], inverse_scale, mask_b16);
+
+            vector_float value[4];
+            asc_bfloat162float(value[0], scaled[0], mask_b16);
+            asc_bfloat162float(value[1], scaled[1], mask_b16);
+            asc_bfloat162float_v2(value[2], scaled[0], mask_b16);
+            asc_bfloat162float_v2(value[3], scaled[1], mask_b16);
+            vector_fp8_e4m3fn_t quantized[4];
+            vector_uint8_t packed;
+            asc_float2e4m3_rn_sat(quantized[0], value[0], mask_b8);
+            asc_float2e4m3_rn_sat_v2(quantized[1], value[1], mask_b8);
+            asc_float2e4m3_rn_sat_v3(quantized[2], value[2], mask_b8);
+            asc_float2e4m3_rn_sat_v4(quantized[3], value[3], mask_b8);
+            asc_or(packed, reinterpret_cast<vector_uint8_t&>(quantized[0]), reinterpret_cast<vector_uint8_t&>(quantized[1]), mask_b8);
+            asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(quantized[2]), mask_b8);
+            asc_or(packed, packed, reinterpret_cast<vector_uint8_t&>(quantized[3]), mask_b8);
+            asc_storealign(reinterpret_cast<__ubuf__ uint8_t*>(fp8 + row_idx * BLOCK_H + h_idx), packed, mask_b8);
         }
     }
 }
