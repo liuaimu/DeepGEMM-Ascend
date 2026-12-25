@@ -88,28 +88,29 @@ struct WorkspaceBuffer {
 constexpr uint32_t kWorkspaceBlockM = 64;
 
 // Prenorm/HC workspace M order is [M block, K split, row within block]
-template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1>
+template <uint32_t kNumKSplits, uint32_t BLOCK_M = 1, uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint64_t get_workspace_m_idx(uint32_t m_idx, uint32_t k_split_idx = 0) {
-    static_assert(BLOCK_M > 0 && kWorkspaceBlockM % BLOCK_M == 0);
-    return (uint64_t(m_idx / kWorkspaceBlockM) * kNumKSplits + k_split_idx) * kWorkspaceBlockM + m_idx % kWorkspaceBlockM;
+    static_assert(BLOCK_M > 0 && kWSBlockM % BLOCK_M == 0);
+    return (uint64_t(m_idx / kWSBlockM) * kNumKSplits + k_split_idx) * kWSBlockM + m_idx % kWSBlockM;
 }
 
-template <uint32_t SHAPE_N>
+template <uint32_t SHAPE_N, uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_prenorm_split_stride_bytes() {
-    return kWorkspaceBlockM * SHAPE_N * sizeof(float);
+    return kWSBlockM * SHAPE_N * sizeof(float);
 }
 
+template <uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_sqr_sum_split_stride_bytes() {
-    return kWorkspaceBlockM * sizeof(float);
+    return kWSBlockM * sizeof(float);
 }
 
-template <uint32_t kNumKSplits, uint32_t M_STRIDE>
+template <uint32_t kNumKSplits, uint32_t M_STRIDE, uint32_t kWSBlockM = kWorkspaceBlockM>
 constexpr __aicore__ uint32_t get_sqr_sum_m_stride_bytes() {
-    static_assert(M_STRIDE % kWorkspaceBlockM == 0);
+    static_assert(M_STRIDE % kWSBlockM == 0);
     return M_STRIDE * kNumKSplits * sizeof(float);
 }
 
-// Prenorm [ceil(M/64), splits, 64, N], then HC [ceil(M/64), splits, 64]
+// Prenorm [ceil(M/WS), splits, WS, N], then HC [ceil(M/WS), splits, WS]
 // RMS reserves the same capacity as HC, packed into smaller M groups by the kernel
 template <uint32_t SHAPE_N, uint32_t kNumKSplits>
 struct MegaHCWorkspaceLayout {
@@ -119,8 +120,8 @@ struct MegaHCWorkspaceLayout {
     const WorkspaceBuffer rms_sqr_sum{hc_sqr_sum.offset + hc_sqr_sum.num_elements, num_rows};
     const uint64_t num_bytes = (rms_sqr_sum.offset + rms_sqr_sum.num_elements) * sizeof(float);
 
-    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m)
-        : num_rows(((uint64_t(shape_m) + kWorkspaceBlockM - 1) / kWorkspaceBlockM) * kNumKSplits * kWorkspaceBlockM) {}
+    constexpr __aicore__ explicit MegaHCWorkspaceLayout(uint32_t shape_m, uint32_t ws_block_m = kWorkspaceBlockM)
+        : num_rows(((uint64_t(shape_m) + ws_block_m - 1) / ws_block_m) * kNumKSplits * ws_block_m) {}
 };
 
 } // namespace deep_gemm::layout::mega_mhc

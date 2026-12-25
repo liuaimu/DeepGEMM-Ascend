@@ -7,6 +7,7 @@
 #include <torch/torch.h>
 
 #include <deep_gemm/layout/mega_mhc.hpp>
+static_assert(sizeof(deep_gemm::layout::mega_mhc::KernelArgs) == 440, "C07_HOST_ABI_440");
 
 #include "../jit/jit.hpp"
 #include "../utils/math.hpp"
@@ -43,6 +44,16 @@ static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_
         const auto rows_per_chunk = kNumAICoresPerSplit * block_m;
         return shape_m / rows_per_chunk * block_m + std::min(shape_m % rows_per_chunk, block_m);
     };
+    // Use M24 on single-wave tail-mix batches in (64, 96] (e.g. T=96) to engage all 4 AICs per K-split
+    const auto tasks_per_m_block = 1 + shape_h / norm_block_h;
+    const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (kNumAIVCores / tasks_per_m_block);
+    if (mix_on_tail_aivs and shape_m > 64 and shape_m <= 96) {
+        const auto r32 = max_rows_per_aic(BLOCK_M);
+        const auto r16 = max_rows_per_aic(BLOCK_M / 2);
+        const auto r24 = max_rows_per_aic(24);
+        if (r24 < r32 and r24 < r16)
+            return 24;
+    }
     return max_rows_per_aic(BLOCK_M) - max_rows_per_aic(BLOCK_M / 2) >= BLOCK_M / 2 ? BLOCK_M / 2 : BLOCK_M;
 }
 
@@ -67,34 +78,59 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     const c10::OptionalDeviceGuard device_guard(x.is_meta() ? std::nullopt : std::make_optional(x.device()));
     const uint32_t num_ai_cores = runtime->get_num_sms();
     DJ_HOST_ASSERT(num_ai_cores == kNumAICores);
-    const int epilogue_block_m = get_epilogue_block_m(shape_m);
-    const uint32_t norm_block_h = get_norm_block_h(shape_m, shape_h, epilogue_block_m);
+    const bool target_common = shape_h == 5120 and is_sf_row_major and y_bf16.has_value() and y_fp8.has_value();
+    const bool t48_mix16_case = shape_m == 48 and target_common;
+    const bool t96_target = shape_m == 96 and target_common;
+    const bool t192_target = shape_m == 192 and target_common;
+    const bool t288_resy_case = shape_m == 288 and target_common;
+    const bool resident_y = t288_resy_case;
+
+    const int epilogue_block_m = resident_y ? 8 : get_epilogue_block_m(shape_m);
+    const uint32_t norm_block_h = resident_y ? static_cast<uint32_t>(shape_h / kNumKSplits) : get_norm_block_h(shape_m, shape_h, epilogue_block_m);
+    const uint32_t mix_block_m = t48_mix16_case ? 16u : static_cast<uint32_t>(epilogue_block_m);
     // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
-    const auto tasks_per_m_block = 1 + shape_h / norm_block_h;
-    const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (kNumAIVCores / tasks_per_m_block);
-    const uint32_t block_m = get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h);
+    const auto num_norm_tasks = ceil_div(shape_m, epilogue_block_m) * (shape_h / norm_block_h);
+    const auto num_mix_tasks = ceil_div(shape_m, mix_block_m);
+    const bool mix_on_tail_aivs = resident_y ? true : (num_norm_tasks + num_mix_tasks <= kNumAIVCores);
+    const uint32_t block_m = t288_resy_case ? 24u : get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h);
+    const uint32_t tokens_per_chunk = resident_y
+        ? static_cast<uint32_t>(ceil_div(shape_m, kNumAICoresPerSplit * block_m) * kNumAICoresPerSplit * block_m)
+        : (block_m == 24 ? 96u : kNumTokensPerChunk);
+    const uint32_t workspace_block_m = block_m == 24 ? 96u : kWorkspaceBlockM;
     // Keep one coefficient block per resident M block on the busiest AIC
-    const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
-    DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
+    const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, tokens_per_chunk), kNumAICoresPerSplit * block_m);
+    DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= tokens_per_chunk);
+    DJ_HOST_ASSERT(not resident_y or (shape_m <= tokens_per_chunk and tokens_per_chunk == num_l1_coeff_stages * kNumAICoresPerSplit * block_m and shape_m % block_m == 0));
     // Keep early BF16/SF stores independent of the RMS workspace layout
     const bool split_norm_quant = y_bf16.has_value() and y_fp8.has_value() and mix_on_tail_aivs;
     const bool full_m_blocks = shape_m % block_m == 0;
+    const bool target_3shape = t48_mix16_case or t96_target or t192_target;
+    // Inherit proven winners: T=48 bm16_alt, T=192 bm16_struct; keep full 4-stage Post L0A/L0B
+    const bool early_store_new_residual = not t48_mix16_case;
+    const bool unlock_bm16_fn3_rms = t48_mix16_case or t192_target;
+    const bool alt_post_bm16 = t48_mix16_case;
+    const bool l1_new_res_2stage = false;
+    const bool preload_rms_weight = false;
+    const bool fused_pipe_nq = false;
+    const bool fast_mix_reg = (t48_mix16_case or t96_target);
     const auto code = std::format(R"(
 #include <deep_gemm/mega_mhc.hpp>
 
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )", shape_h * kNumRoutes, norm_block_h, num_l1_coeff_stages,
-        is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks);
+        is_sf_row_major, y_bf16.has_value(), y_fp8.has_value(), epilogue_block_m, mix_on_tail_aivs, block_m, split_norm_quant, full_m_blocks,
+        mix_block_m, resident_y, early_store_new_residual, unlock_bm16_fn3_rms, alt_post_bm16, l1_new_res_2stage,
+        preload_rms_weight, fused_pipe_nq, fast_mix_reg);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_mhc", code, {.optimize_level = "3"});
         return;
     }
     const auto kernel = jit->compile("mega_mhc", code, {.optimize_level = "3"});
 
-    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
+    const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m, workspace_block_m);
     // Shifted needs intermediate BF16 Y even when only FP8 is requested
     const uint64_t num_y_bytes = !y_bf16.has_value() ? uint64_t(shape_m) * shape_h * sizeof(uint16_t) : 0;
     const auto workspace = torch::empty({static_cast<int64_t>(workspace_layout.num_bytes + num_y_bytes)}, x.options().dtype(torch::kByte));

@@ -210,7 +210,7 @@ __simd_vf__ inline void vf_preapply_sqr_sum_from_nz(__ubuf__ float* new_residual
     constexpr uint32_t kNumRowsPerVector = VL_b32 / FRAC_K;
     constexpr uint32_t kNZKStride = (BLOCK_M + 1) * FRAC_K;
     constexpr uint32_t kNZRouteStride = BLOCK_H / FRAC_K * kNZKStride;
-    static_assert(kNumRoutes == 4 && FRAC_K == 8 && (BLOCK_M == kNumRowsPerVector || BLOCK_M == 2 * kNumRowsPerVector));
+    static_assert(kNumRoutes == 4 && FRAC_K == 8 && BLOCK_M > 0 && BLOCK_M <= 2 * kNumRowsPerVector && BLOCK_M % 4 == 0);
 
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -320,6 +320,164 @@ __simd_vf__ inline void vf_preapply_sqr_sum_from_nz(__ubuf__ float* new_residual
             vector_bfloat16_t y_nd;
             asc_gather(y_nd, y_packed, reinterpret_cast<vector_uint16_t&>(y_nd_idx));
             asc_storealign_postupdate(y_bf16_ptr, y_nd, BLOCK_H / (2 * FRAC_K), 1, y_mask_b16);
+        }
+
+        // Reduce H8 lanes to one square sum per token
+        vector_float hc_sqr_sum_reduced, rms_sqr_sum_reduced;
+        asc_add(hc_sqr_sum0, hc_sqr_sum0, hc_sqr_sum1, mask_b32);
+        asc_add(rms_sqr_sum0, rms_sqr_sum0, rms_sqr_sum1, mask_b32);
+        asc_reduce_sum_datablock(hc_sqr_sum_reduced, hc_sqr_sum0, mask_b32);
+        asc_reduce_sum_datablock(rms_sqr_sum_reduced, rms_sqr_sum0, mask_b32);
+
+        // Accumulate previous H-block square sums
+        if (!is_first_h_block) {
+            vector_float previous_hc_sqr_sum, previous_rms_sqr_sum;
+            asc_loadalign(previous_hc_sqr_sum, hc_sqr_sum + m_idx);
+            asc_loadalign(previous_rms_sqr_sum, rms_sqr_sum + m_idx);
+            asc_add(hc_sqr_sum_reduced, hc_sqr_sum_reduced, previous_hc_sqr_sum, row_mask_b32);
+            asc_add(rms_sqr_sum_reduced, rms_sqr_sum_reduced, previous_rms_sqr_sum, row_mask_b32);
+        }
+
+        asc_storealign(hc_sqr_sum + m_idx, hc_sqr_sum_reduced, row_mask_b32);
+        asc_storealign(rms_sqr_sum + m_idx, rms_sqr_sum_reduced, row_mask_b32);
+    }
+}
+
+// Zero UB padding columns [kValidH, kStrideH) in resident Y and weight once at startup
+template <uint32_t kNumRows, uint32_t kValidH, uint32_t kStrideH>
+__simd_vf__ inline void vf_zero_res_y_pad(__ubuf__ bfloat16_t* y_res, __ubuf__ bfloat16_t* weight_res) {
+    constexpr uint32_t VL_b16 = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    static_assert(kStrideH > kValidH and (kStrideH - kValidH) == VL_b16);
+    vector_bfloat16_t zero;
+    asc_duplicate_scalar(zero, 0);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    asc_storealign(weight_res + kValidH, zero, mask_b16);
+    for (uint32_t row = 0; row < kNumRows; ++ row)
+        asc_storealign(y_res + row * kStrideH + kValidH, zero, mask_b16);
+}
+
+// PreApply from FP32 NZ: write BF16 Y and accumulate HC/RMS square sums for valid rows
+template <uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t kNumRoutes, uint32_t kYRowStrideH>
+__simd_vf__ inline void vf_preapply_sqr_sum_from_nz_strided(__ubuf__ float* new_residual_nz, __ubuf__ float* hc_sqr_sum,
+                                                    __ubuf__ float* shifted_prev_mix, __ubuf__ bfloat16_t* y_bf16,
+                                                    __ubuf__ float* rms_sqr_sum, uint32_t actual_m, const bool is_first_h_block) {
+    constexpr uint32_t VL_b32 = sizeof(vector_float) / sizeof(float);
+
+    constexpr uint32_t FRAC_K = get_frac_k<float>();
+    constexpr uint32_t kNumRowsPerVector = VL_b32 / FRAC_K;
+    constexpr uint32_t kNZKStride = (BLOCK_M + 1) * FRAC_K;
+    constexpr uint32_t kNZRouteStride = BLOCK_H / FRAC_K * kNZKStride;
+    static_assert(kNumRoutes == 4 && FRAC_K == 8 && BLOCK_M > 0 && BLOCK_M <= 2 * kNumRowsPerVector && BLOCK_M % 4 == 0);
+
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+
+    // Broadcast [token, route] -> [token, h8]: [t0_r x8, t1_r x8, ...], with t0 at m_idx
+    // pre_coeff_idx = (m_idx + lane // 8) * 4 + route_idx
+    vector_int32_t lane_idx_b32, pre_base_idx;
+    asc_arange(lane_idx_b32, 0);
+    asc_shiftright_scalar(pre_base_idx, lane_idx_b32, __builtin_ctz(FRAC_K), mask_b32);
+    asc_shiftleft_scalar(pre_base_idx, pre_base_idx, __builtin_ctz(kNumRoutes), mask_b32);
+    vector_float pre_coeff_all;
+    asc_loadalign(pre_coeff_all, shifted_prev_mix);
+
+    // Gather [H8 half, token, h8] into [token, h16] after packing the even BF16 cast lanes
+    // y_nd_idx = (lane // 16) * 8 + lane % 8 + ((lane % 16) // 8) * 64
+    vector_int16_t lane_idx_b16;
+    vector_int16_t h_lane_idx, h_half_offset;
+    vector_int16_t m_offset, y_nd_idx;
+    vector_int16_t frac_k_mask, h_half_mask;
+    asc_arange(lane_idx_b16, 0);
+    asc_duplicate_scalar(frac_k_mask, int16_t(FRAC_K - 1), mask_b16);
+    asc_duplicate_scalar(h_half_mask, int16_t(FRAC_K), mask_b16);
+    asc_and(h_lane_idx, lane_idx_b16, frac_k_mask, mask_b16);
+    asc_shiftright_scalar(m_offset, lane_idx_b16, __builtin_ctz(2 * FRAC_K), mask_b16);
+    asc_shiftleft_scalar(m_offset, m_offset, __builtin_ctz(FRAC_K), mask_b16);
+    asc_and(h_half_offset, lane_idx_b16, h_half_mask, mask_b16);
+    asc_shiftleft_scalar(h_half_offset, h_half_offset, __builtin_ctz(kNumRowsPerVector), mask_b16);
+    asc_add(y_nd_idx, m_offset, h_lane_idx, mask_b16);
+    asc_add(y_nd_idx, y_nd_idx, h_half_offset, mask_b16);
+
+    #pragma unroll
+    for (uint32_t m_idx = 0; m_idx < BLOCK_M; m_idx += kNumRowsPerVector) {
+        if (m_idx >= actual_m)
+            continue;
+        uint32_t num_rows = min(kNumRowsPerVector, actual_m - m_idx);
+        uint32_t num_y_values = num_rows * 2 * FRAC_K;
+        const auto row_mask_b32 = asc_update_mask_b32(num_rows);
+        const auto y_mask_b16 = asc_update_mask_b16(num_y_values);
+
+        vector_float pre_coeff[kNumRoutes];
+        #pragma unroll
+        for (uint32_t route_idx = 0; route_idx < kNumRoutes; ++ route_idx) {
+            vector_int32_t pre_coeff_idx;
+            asc_add_scalar(pre_coeff_idx, pre_base_idx, int32_t(m_idx * kNumRoutes + route_idx), mask_b32);
+            asc_gather(pre_coeff[route_idx], pre_coeff_all, reinterpret_cast<vector_uint32_t&>(pre_coeff_idx));
+        }
+
+        vector_float hc_sqr_sum0, hc_sqr_sum1;
+        vector_float rms_sqr_sum0, rms_sqr_sum1;
+        asc_duplicate_scalar(hc_sqr_sum0, 0.0f, mask_b32);
+        asc_duplicate_scalar(hc_sqr_sum1, 0.0f, mask_b32);
+        asc_duplicate_scalar(rms_sqr_sum0, 0.0f, mask_b32);
+        asc_duplicate_scalar(rms_sqr_sum1, 0.0f, mask_b32);
+
+        auto* y_bf16_ptr = y_bf16 + m_idx * kYRowStrideH;
+        #pragma unroll 1
+        for (uint32_t h_idx = 0; h_idx < BLOCK_H; h_idx += 2 * FRAC_K) {
+            // Load two H8 fragments for every route
+            vector_float new_residual[kNumRoutes][2];
+            #pragma unroll
+            for (uint32_t route_idx = 0; route_idx < kNumRoutes; ++ route_idx) {
+                auto* new_residual_ptr = new_residual_nz + route_idx * kNZRouteStride + (h_idx / FRAC_K) * kNZKStride + m_idx * FRAC_K;
+                #pragma unroll
+                for (uint32_t h_frac_idx = 0; h_frac_idx < 2; ++ h_frac_idx)
+                    asc_loadalign(new_residual[route_idx][h_frac_idx], new_residual_ptr + h_frac_idx * kNZKStride);
+            }
+
+            // Independent route-parity chains preserve the reduction order
+            #pragma unroll
+            for (uint32_t h_frac_idx = 0; h_frac_idx < 2; ++ h_frac_idx) {
+                #pragma unroll
+                for (uint32_t route_idx = 0; route_idx < kNumRoutes; ++ route_idx) {
+                    if (route_idx % 2 == 0)
+                        asc_mula(hc_sqr_sum0, new_residual[route_idx][h_frac_idx], new_residual[route_idx][h_frac_idx], mask_b32);
+                    else
+                        asc_mula(hc_sqr_sum1, new_residual[route_idx][h_frac_idx], new_residual[route_idx][h_frac_idx], mask_b32);
+                }
+            }
+
+            // Explicit named accumulators: nested unrolled updates to y[h_frac_idx]
+            // lost the middle two route FMAs in this toolchain's generated VF
+            vector_float y0, y1;
+            asc_mul(y0, new_residual[0][0], pre_coeff[0], mask_b32);
+            asc_mul(y1, new_residual[0][1], pre_coeff[0], mask_b32);
+            #pragma unroll
+            for (uint32_t route_idx = 1; route_idx < kNumRoutes; ++ route_idx) {
+                asc_mula(y0, new_residual[route_idx][0], pre_coeff[route_idx], mask_b32);
+                asc_mula(y1, new_residual[route_idx][1], pre_coeff[route_idx], mask_b32);
+            }
+
+            vector_bfloat16_t y_bf16_0, y_bf16_1;
+            asc_float2bfloat16_rn_sat(y_bf16_0, y0, mask_b16);
+            asc_float2bfloat16_rn_sat(y_bf16_1, y1, mask_b16);
+
+            // RMS must observe the same BF16-rounded y that is written to GM
+            asc_bfloat162float(y0, y_bf16_0, mask_b16);
+            asc_bfloat162float(y1, y_bf16_1, mask_b16);
+            asc_mula(rms_sqr_sum0, y0, y0, mask_b32);
+            asc_mula(rms_sqr_sum1, y1, y1, mask_b32);
+
+            // BF16 casts are [t0_h0, _, ...] and [t0_h8, _, ...], with t0/h0 at m_idx/h_idx
+            // Deinterleave: y_packed = [t0_h0..7, ..., t7_h0..7, t0_h8..15, ..., t7_h8..15]
+            vector_bfloat16_t y_packed, unused;
+            asc_deintlv(y_packed, unused, y_bf16_0, y_bf16_1);
+
+            // y_nd = [t0_h0..15, t1_h0..15, ...]; store each H16 fragment in its token row
+            vector_bfloat16_t y_nd;
+            asc_gather(y_nd, y_packed, reinterpret_cast<vector_uint16_t&>(y_nd_idx));
+            static_assert(kYRowStrideH % (2 * FRAC_K) == 0);
+            asc_storealign_postupdate(y_bf16_ptr, y_nd, kYRowStrideH / (2 * FRAC_K), 1, y_mask_b16);
         }
 
         // Reduce H8 lanes to one square sum per token
