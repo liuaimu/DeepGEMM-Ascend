@@ -22,7 +22,7 @@ QKV_SHAPES = (
     (513, 32768),
     (513, 36864),
 )
-O_PROJ_SHAPES = (1, 96, 128, 192, 224, 240, 256, 513)
+O_PROJ_SHAPES = (1, 33, 48, 81, 96, 128, 177, 192, 224, 240, 256, 257, 272, 288, 289, 513)
 
 
 def calc_diff(actual: torch.Tensor, expected: torch.Tensor) -> float:
@@ -396,7 +396,7 @@ def test_v41f_wv_o_proj(
         check_replay(case, deep_gemm.experimental.v41f_wv_o_proj, check_o_proj_reference, ('y',), 'o_proj', rounds)
         if not skip_prof:
             benchmark_o_proj(case)
-        if m in (1, 128, 256, 513):
+        if m in (1, 48, 96, 128, 192, 256, 257, 288, 289, 513):
             check_o_proj_alignment(case)
     print(flush=True)
 
