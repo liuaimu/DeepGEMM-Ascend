@@ -199,7 +199,8 @@ __global__ __vector__ void paged_sparse_mqa_all_indices(
 }
 
 template <bool kFirst, bool kIsFP4, uint32_t kNumHeads, uint32_t kSparseBlockKV, uint64_t kPageStride,
-          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens>
+          uint32_t kPageKV, bool kSelect = false, bool kAllFit = false, uint32_t kLocalTokens = kMaxOutputTokens,
+          bool kRetire = false>
 __aicore__ inline void run_paged_sparse_mqa_logits(
     uint32_t weights_stride, uint32_t logits_stride,
     __gm__ uint8_t* q, __gm__ int16_t* sf_q, __gm__ uint8_t* raw_kv,
@@ -444,6 +445,14 @@ __aicore__ inline void run_paged_sparse_mqa_logits(
         }
         if constexpr (!kFirst)
             wait_flags<PIPE_MTE1, PIPE_MTE2, 2>();
+        if constexpr (kRetire) {
+            // An inlined stage must consume its final free-slot notifications.
+            wait_flags<PIPE_M, PIPE_MTE1, kNumL0BStages>();
+            if constexpr (!kFirst)
+                wait_flags<PIPE_MTE1, PIPE_MTE2, kNumKVStages, 2>();
+            wait_intra_blocks<PIPE_FIX, kNumScoreStages>(0);
+            wait_intra_blocks<PIPE_FIX, kNumScoreStages>(1);
+        }
         set_intra_block(PIPE_FIX, 0, kFinishFlag);
         set_intra_block(PIPE_FIX, 1, kFinishFlag);
     } else {
@@ -630,6 +639,10 @@ __aicore__ inline void run_paged_sparse_mqa_logits(
         if constexpr (kFirst) {
             wait_flags<PIPE_V, PIPE_MTE2, 2>();
             wait_flags<PIPE_MTE3, PIPE_V, 2>();
+        }
+        if constexpr (kRetire && kFirst) {
+            for (uint32_t stage = aiv_idx ^ 1u; stage < kNumKVStages; stage += 2)
+                wait_intra_block(PIPE_MTE3, aiv_idx, kNumScoreStages + stage);
         }
         wait_intra_block(PIPE_MTE3, aiv_idx, kFinishFlag);
         if constexpr (kSelect) {

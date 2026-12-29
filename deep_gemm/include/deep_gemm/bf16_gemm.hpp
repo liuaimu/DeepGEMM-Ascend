@@ -25,7 +25,7 @@ template <
     bool kDirectStore = false, bool kResidentA = false, bool kResidentB = false,
     typename... DirectStoreTasks
 >
-__global__ __mix__(1, kDirectStore && sizeof...(DirectStoreTasks) == 0 ? 0 : 2) void bf16_gemm_impl(
+__aicore__ __forceinline__ void bf16_gemm_body(
     gm_ptr<bfloat16_t, kMajorA> gm_a,
     gm_ptr<bfloat16_t, kMajorB> gm_b,
     gm_ptr<cd_dtype_t> gm_d,
@@ -33,7 +33,6 @@ __global__ __mix__(1, kDirectStore && sizeof...(DirectStoreTasks) == 0 ? 0 : 2) 
     __gm__ int32_t* grouped_layout, uint32_t num_groups,
     epilogue::Args epilogue_args, DirectStoreTasks... tasks
 ) {
-    asc_init();
 
     static_assert(kDirectStore || sizeof...(DirectStoreTasks) == 0);
     if constexpr (kDirectStore) {
@@ -197,6 +196,42 @@ __global__ __mix__(1, kDirectStore && sizeof...(DirectStoreTasks) == 0 ? 0 : 2) 
             epilogue.aiv_drain(d, m_idx, n_idx, actual_m, actual_n, s_epi, batch_idx, scheduler.get_num_padding_rows(m_block_idx));
         }
     }
+}
+
+template <
+    Major kMajorA, Major kMajorB,
+    uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
+    uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+    uint32_t MAD_M, uint32_t MAD_N, uint32_t MAD_K,
+    uint32_t kNumL1Stages, uint32_t kNumL0Stages,
+    uint32_t kNumEpilogueStages,
+    uint32_t kNumCores,
+    asc_load_l2_cache_mode kL2CtrlA,
+    asc_load_l2_cache_mode kL2CtrlB,
+    asc_store_l2_cache_mode kL2CtrlStoreCd,
+    bool kWithAccumulation,
+    GemmType kGemmType,
+    typename cd_dtype_t,
+    template <typename> class epilogue_operator_t,
+    uint32_t kAlignment,
+    bool kDirectStore = false, bool kResidentA = false, bool kResidentB = false,
+    typename... DirectStoreTasks
+>
+__global__ __mix__(1, kDirectStore && sizeof...(DirectStoreTasks) == 0 ? 0 : 2) void bf16_gemm_impl(
+    gm_ptr<bfloat16_t, kMajorA> gm_a,
+    gm_ptr<bfloat16_t, kMajorB> gm_b,
+    gm_ptr<cd_dtype_t> gm_d,
+    uint32_t shape_m_runtime, uint32_t shape_n_runtime, uint32_t shape_k_runtime,
+    __gm__ int32_t* grouped_layout, uint32_t num_groups,
+    epilogue::Args epilogue_args, DirectStoreTasks... tasks
+) {
+    asc_init();
+    bf16_gemm_body<kMajorA, kMajorB, SHAPE_M, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, BLOCK_K,
+        MAD_M, MAD_N, MAD_K, kNumL1Stages, kNumL0Stages, kNumEpilogueStages,
+        kNumCores, kL2CtrlA, kL2CtrlB, kL2CtrlStoreCd, kWithAccumulation, kGemmType,
+        cd_dtype_t, epilogue_operator_t, kAlignment, kDirectStore, kResidentA, kResidentB>(
+            gm_a, gm_b, gm_d, shape_m_runtime, shape_n_runtime, shape_k_runtime,
+            grouped_layout, num_groups, epilogue_args, tasks...);
 }
 
 } // namespace deep_gemm

@@ -13,6 +13,7 @@
 #include "apis/aclnn.hpp"
 #include "apis/mega_mhc.hpp"
 #include "apis/mega_moe.hpp"
+#include "apis/omok.hpp"
 #include "apis/mega_gate.hpp"
 #include "apis/mega_compressor.hpp"
 #include "apis/indexer_prologue_qw.hpp"
@@ -50,6 +51,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::aclnn_api::register_apis(m);
     deep_gemm::mega_mhc::register_apis(m);
     deep_gemm::mega_moe::register_apis(m);
+    deep_gemm::omok::register_apis(m);
     deep_gemm::mega_gate::register_apis(m);
     deep_gemm::mega_compressor::register_apis(m);
     deep_gemm::ipqw::register_apis(m);

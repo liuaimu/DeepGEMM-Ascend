@@ -540,19 +540,16 @@ __aicore__ inline void build_aiv_interval(
 }
 
 template <uint32_t kNumMaxSparseBlocks, uint32_t kSparseBlockKV, uint32_t kPageKV, uint32_t kSplitKV, uint32_t kNumAIVs>
-__global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
+__aicore__ inline void run_paged_sparse_mqa_prepare(
+    uint32_t aiv_idx, __ubuf__ uint32_t* ub_workspace, __ubuf__ LocalHeader* ub_header,
     __gm__ int32_t* sparse_kv_block_indices, __gm__ uint32_t* context_lens, __gm__ uint32_t* indices, __gm__ int32_t* block_table,
     __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ QBlockStats* q_block_stats,
     __gm__ uint64_t* range_costs, uint64_t num_q_tokens, uint64_t block_table_stride, __gm__ uint32_t* dst_kv_splits, __gm__ uint32_t* row_info
 ) {
-    asc_init();
     constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
     static_assert(kNumMaxSparseBlocks <= kRowCapacity && kNumAIVs <= 64);
     static_assert(kNumAIVs * sizeof(uint64_t) <= kMetadataAlignmentBytes);
     static_assert((24 * kRowCapacity + 256) * sizeof(uint32_t) + sizeof(LocalHeader) + 1024 <= kSparseUBBytes);
-    __ubuf__ uint32_t ub_workspace[24 * kRowCapacity + 256], ub_header_storage[sizeof(LocalHeader) / sizeof(uint32_t)];
-    auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(ub_header_storage);
-    const uint32_t aiv_idx = asc_get_block_idx();
     const uint32_t first = (aiv_idx * num_q_tokens + kNumAIVs - 1) / kNumAIVs;
     const uint32_t end = ((aiv_idx + 1) * num_q_tokens + kNumAIVs - 1) / kNumAIVs;
     const uint32_t query_begin = first < end ? align_q_block_begin(indices, first, num_q_tokens) : first;
@@ -564,6 +561,21 @@ __global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
     build_aiv_interval<kNumMaxSparseBlocks, kSparseBlockKV, kPageKV, kSplitKV, kNumAIVs / 2>(
         ub_workspace, ub_header, q_block_stats, range_costs, indices, sparse_kv_block_indices, block_table, block_table_stride, physical_kv_token_starts,
         mapping, dst_kv_splits, static_cast<uint32_t>(num_q_tokens), aiv_idx, row_info);
+}
+
+template <uint32_t kNumMaxSparseBlocks, uint32_t kSparseBlockKV, uint32_t kPageKV, uint32_t kSplitKV, uint32_t kNumAIVs>
+__global__ __mix__(0, 1) void paged_sparse_mqa_prepare_impl(
+    __gm__ int32_t* sparse_kv_block_indices, __gm__ uint32_t* context_lens, __gm__ uint32_t* indices, __gm__ int32_t* block_table,
+    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ QBlockStats* q_block_stats,
+    __gm__ uint64_t* range_costs, uint64_t num_q_tokens, uint64_t block_table_stride, __gm__ uint32_t* dst_kv_splits, __gm__ uint32_t* row_info
+) {
+    asc_init();
+    constexpr uint32_t kRowCapacity = kMaxOutputTokens / kSparseBlockKV;
+    __ubuf__ uint32_t ub_workspace[24 * kRowCapacity + 256], ub_header_storage[sizeof(LocalHeader) / sizeof(uint32_t)];
+    auto ub_header = reinterpret_cast<__ubuf__ LocalHeader*>(ub_header_storage);
+    run_paged_sparse_mqa_prepare<kNumMaxSparseBlocks, kSparseBlockKV, kPageKV, kSplitKV, kNumAIVs>(
+        asc_get_block_idx(), ub_workspace, ub_header, sparse_kv_block_indices, context_lens, indices, block_table, physical_kv_token_starts,
+        mapping, q_block_stats, range_costs, num_q_tokens, block_table_stride, dst_kv_splits, row_info);
 }
 
 } // namespace deep_gemm::paged_sparse_mqa_logits_metadata

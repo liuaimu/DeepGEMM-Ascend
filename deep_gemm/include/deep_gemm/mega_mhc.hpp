@@ -15,14 +15,12 @@ template <
     uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
     typename Gate = void
 >
-__global__ __mix__(1, 2) void mega_mhc_kernel(std::conditional_t<std::is_void_v<Gate>, KernelArgs, FusedKernelArgs>) {
+__aicore__ __forceinline__ void run_mega_mhc(const KernelArgs& args) {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
     static_assert(kEpilogueBlockM == 8 or kEpilogueBlockM == 16);
     constexpr uint32_t SUB_BLOCK_M = BLOCK_M / kNumSubAIVs;
     static_assert(kStoreBF16 or kStoreFP8);
-    asc_init();
     constexpr bool kWithGate = not std::is_void_v<Gate>;
-    const auto& args = get_replicated_args<KernelArgs, kWithGate ? kGateArgStride : kArgCopyStrideBytes>();
     const auto &gm_residual = args.gm_residual, &gm_layer_input = args.gm_layer_input;
     const auto &gm_fn = args.gm_fn, &gm_shifted_prev_mix = args.gm_shifted_prev_mix,
                &gm_post_mix = args.gm_post_mix, &gm_comb_res_mix = args.gm_comb_res_mix;
@@ -793,6 +791,21 @@ __global__ __mix__(1, 2) void mega_mhc_kernel(std::conditional_t<std::is_void_v<
         asc_sync_pipe(PIPE_ALL);
         Gate::run(get_replicated_args<FusedKernelArgs, kGateArgStride>().gate);
     }
+}
+
+template <
+    uint32_t SHAPE_K, uint32_t NORM_BLOCK_H, uint32_t kNumL1CoeffStages,
+    bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
+    uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
+    uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
+    typename Gate = void
+>
+__global__ __mix__(1, 2) void mega_mhc_kernel(std::conditional_t<std::is_void_v<Gate>, KernelArgs, FusedKernelArgs>) {
+    asc_init();
+    constexpr bool kWithGate = not std::is_void_v<Gate>;
+    const auto& args = get_replicated_args<KernelArgs, kWithGate ? kGateArgStride : kArgCopyStrideBytes>();
+    run_mega_mhc<SHAPE_K, NORM_BLOCK_H, kNumL1CoeffStages, kIsSFRowMajor, kStoreBF16, kStoreFP8,
+                 kEpilogueBlockM, kMixOnTailAIVs, BLOCK_M, kSplitNormQuant, kFullMBlocks, Gate>(args);
 }
 
 } // namespace deep_gemm::mega_mhc

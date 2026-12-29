@@ -23,6 +23,7 @@
 #include "../backends/hccl.hpp"
 #include "../jit/jit.hpp"
 #include "../jit_kernels/mega_moe.hpp"
+#include "omok_moe.hpp"
 
 namespace deep_gemm::mega_moe {
 
@@ -511,6 +512,7 @@ static void __instantiate() {{
 }
 
 static void register_apis(py::module_& m) {
+    ::deep_gemm::omok::moe::register_ffn(m);
     m.def("_prepare_w4_inputs", &try_prepare_w4_inputs);
     m.def("_m2_prepare_inputs", &m2_prepare_inputs, py::arg("x"), py::arg("down"), py::arg("routed"),
           py::arg("routed_sf"), py::arg("shared"), py::arg("shared_sf"), py::arg("scratch") = py::none(),
@@ -522,6 +524,7 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_readonly("buffer_offsets", &SymmBuffer::buffer_offsets)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),

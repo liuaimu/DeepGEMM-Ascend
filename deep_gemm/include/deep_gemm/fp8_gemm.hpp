@@ -33,7 +33,7 @@ template <
     uint32_t kAlignment,
     bool kDirectStore = false, bool kSingleMBlock = false
 >
-__global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
+__aicore__ __forceinline__ void fp8_gemm_body(
     gm_ptr<ab_dtype_t, kMajorA> gm_a,
     gm_ptr<ab_dtype_t, kMajorB> gm_b,
     __gm__ int16_t* gmem_sfa,
@@ -43,7 +43,6 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
     __gm__ int32_t* grouped_layout, uint32_t num_groups,
     epilogue::Args epilogue_args
 ) {
-    asc_init();
     static_assert(!kSingleMBlock || kGemmType == GemmType::Normal);
 
     if constexpr (kDirectStore) {
@@ -285,6 +284,43 @@ __global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
             epilogue.aiv_drain(d, m_idx, n_idx, actual_m, actual_n, s_epi, is_batched ? batch_idx : d_group_idx, scheduler.get_num_padding_rows(m_block_idx));
         }
     }
+}
+
+template <
+    Major kMajorA, Major kMajorB,
+    uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
+    uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+    uint32_t MAD_M, uint32_t MAD_N, uint32_t MAD_K,
+    uint32_t kNumL1Stages, uint32_t kNumL0Stages,
+    uint32_t kSFKBlocks, uint32_t kNumL1SFStages,
+    uint32_t kNumEpilogueStages,
+    uint32_t kNumCores,
+    asc_load_l2_cache_mode kL2CtrlA, asc_load_l2_cache_mode kL2CtrlB, asc_store_l2_cache_mode kL2CtrlStoreCd,
+    bool kWithAccumulation,
+    GemmType kGemmType,
+    typename ab_dtype_t,
+    typename cd_dtype_t,
+    template <typename> class epilogue_operator_t,
+    uint32_t kAlignment,
+    bool kDirectStore = false, bool kSingleMBlock = false
+>
+__global__ __mix__(1, kDirectStore ? 0 : 2) void fp8_gemm_impl(
+    gm_ptr<ab_dtype_t, kMajorA> gm_a,
+    gm_ptr<ab_dtype_t, kMajorB> gm_b,
+    __gm__ int16_t* gmem_sfa,
+    __gm__ int16_t* gmem_sfb,
+    gm_ptr<cd_dtype_t, Major::K> gm_d,
+    uint32_t shape_m_runtime, uint32_t shape_n_runtime, uint32_t shape_k_runtime,
+    __gm__ int32_t* grouped_layout, uint32_t num_groups,
+    epilogue::Args epilogue_args
+) {
+    asc_init();
+    fp8_gemm_body<kMajorA, kMajorB, SHAPE_M, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N, BLOCK_K,
+        MAD_M, MAD_N, MAD_K, kNumL1Stages, kNumL0Stages, kSFKBlocks, kNumL1SFStages, kNumEpilogueStages,
+        kNumCores, kL2CtrlA, kL2CtrlB, kL2CtrlStoreCd, kWithAccumulation, kGemmType,
+        ab_dtype_t, cd_dtype_t, epilogue_operator_t, kAlignment, kDirectStore, kSingleMBlock>(
+            gm_a, gm_b, gmem_sfa, gmem_sfb, gm_d, shape_m_runtime, shape_n_runtime, shape_k_runtime,
+            grouped_layout, num_groups, epilogue_args);
 }
 
 } // namespace deep_gemm

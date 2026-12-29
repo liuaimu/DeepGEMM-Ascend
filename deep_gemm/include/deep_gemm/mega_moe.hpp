@@ -1714,7 +1714,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
           bool kBalanceDecodeRows = false, bool kPeerReturn = false>
-__global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
+__aicore__ __forceinline__ void run_mega_moe(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
                                             __gm__ rmsnorm_type* rms_weight, float rms_eps) {
@@ -1741,7 +1741,6 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static_assert(not kShortRoutedK or (kLowLatency and kNumSharedExperts == 0 and kLinear1FP4));
     static_assert(not kOverlapSharedDispatch or (not kLowLatency and not kDirectRoutedFP4 and
                   kLinear1FP4 and kLinear2FP4 and kSharedW8A8 and kNumSharedExperts == 1));
-    asc_init();
     const uint32_t core_idx = static_cast<uint32_t>(block_idx);
 
     const auto buffer = __builtin_bit_cast(__gm__ uint8_t*, static_cast<uint64_t>(sym_buffer.base));
@@ -1815,6 +1814,26 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     // Drain this AIV's output stores independently of AIC cleanup.
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
+}
+
+template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
+          uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+          bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
+          bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
+          bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false>
+__global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                                            const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
+                                            layout::SymBuffer sym_buffer,
+                                            __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+    asc_init();
+    run_mega_moe<kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk,
+                 kHidden, kIntermediateHidden, kLowLatency, kNumMaxProgressBlocks, rmsnorm_type,
+                 kRMSNorm, kLinear1FP4, kLinear2FP4, kSharedW8A8, kDirectRoutedFP4,
+                 kOverlapSharedDispatch, kShortRoutedK, kRoutedW8A8, kSiTUGLU, kM2Projected,
+                 kBalanceDecodeRows, kPeerReturn>(
+        output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp,
+        gate_beta, up_beta, sym_buffer, rms_weight, rms_eps);
 }
 
 } // namespace deep_gemm::mega_moe

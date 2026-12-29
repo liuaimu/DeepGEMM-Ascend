@@ -21,7 +21,7 @@ struct WvOProjArgs {
 namespace deep_gemm::experimental {
 
 inline constexpr uint32_t kNumGroups = 8, kWvInputDim = 4096, kWvOutputDim = 1024;
-inline constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
+inline constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kWvHidden = 5120;
 
 inline constexpr uint32_t kWvL1BSlotBase = 0, kOL1BSlotBase = 4, kOPrefetchStartSlot = 8;
 inline constexpr uint32_t kWvEpilogueSlot = 9, kSelfMidReadySlot = 11, kMidStoredSlot = 13, kODrainSlot = 15;
@@ -120,9 +120,8 @@ __simd_vf__ inline void vf_nd_to_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst
 }
 
 template <uint32_t BLOCK_M, bool kSingleMBlock>
-__global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
-    asc_init();
-    const auto& [x, x_sf, wv, wv_sf, o, mid, mid_sf, shape_m, x_sf_stride, o_sf, y] = get_replicated_args<WvOProjArgs>();
+__aicore__ inline void v41f_wv_o_proj_body(const WvOProjArgs& args) {
+    const auto& [x, x_sf, wv, wv_sf, o, mid, mid_sf, shape_m, x_sf_stride, o_sf, y] = args;
 
     constexpr uint32_t BLOCK_N_WV = 256, MAD_N_WV = 128, BLOCK_N_O = 160;
     constexpr uint32_t BLOCK_K = 256, MAD_K = 128, FRAC_K = get_frac_k<uint8_t>();
@@ -161,8 +160,8 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
     const gm_ptr<int16_t, Major::MN> gm_sfa_wv(x_sf_stride, reinterpret_cast<uintptr_t>(x_sf), uint64_t(x_sf_stride) * kWvShapeSFK);
     const gm_ptr<int16_t, Major::MN> gm_sfb_wv(kWvOutputDim, reinterpret_cast<uintptr_t>(wv_sf), uint64_t(kWvOutputDim) * kWvShapeSFK);
     const gm_ptr<float8_e4m3_t, Major::K> gm_b_o(kMidDim, reinterpret_cast<uintptr_t>(o));
-    const gm_ptr<int16_t, Major::MN> gm_sfb_o(kHidden, reinterpret_cast<uintptr_t>(o_sf));
-    const gm_ptr<bfloat16_t, Major::K> gm_y(kHidden, reinterpret_cast<uintptr_t>(y));
+    const gm_ptr<int16_t, Major::MN> gm_sfb_o(kWvHidden, reinterpret_cast<uintptr_t>(o_sf));
+    const gm_ptr<bfloat16_t, Major::K> gm_y(kWvHidden, reinterpret_cast<uintptr_t>(y));
 
     // Pin O-proj B scales at the base of L1 across Wv and all O-proj M-tiles
     constexpr l1_ptr<int16_t> l1_sfb_o(BLOCK_N_O, kOShapeSFK, 0);
@@ -500,9 +499,9 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
             const uint32_t k_block_idx = (core_idx + step_idx) % kNumOKBlocks;
             const uint32_t stage_idx = (step_idx + kExtraORawStages) % kNumORawStages;
             if constexpr (kONZ) {
-                const auto src = gm_b_o.template ptr<uint8_t>() + k_block_idx * BLOCK_K * kHidden +
+                const auto src = gm_b_o.template ptr<uint8_t>() + k_block_idx * BLOCK_K * kWvHidden +
                                  (o_n_idx + subblock_idx * kHalfNO) * FRAC_K;
-                load_nz.template operator()<kHalfNO, kHidden>(ub_o_raw[stage_idx], src, kL2CtrlB);
+                load_nz.template operator()<kHalfNO, kWvHidden>(ub_o_raw[stage_idx], src, kL2CtrlB);
             } else {
                 copy_gm_to_ub(ub_o_raw[stage_idx].ptr(), b_o.index(0, k_block_idx * BLOCK_K).template ptr<uint8_t>(),
                               kHalfNO, BLOCK_K, b_o.stride_outer, kL2CtrlB);
@@ -673,6 +672,12 @@ __global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
         wait_intra_blocks<PIPE_MTE3, kNumL1StagesO, kOL1BSlotBase>(subblock_idx);
         set_intra_block(PIPE_MTE3, subblock_idx, kODrainSlot);
     }
+}
+
+template <uint32_t BLOCK_M, bool kSingleMBlock>
+__global__ __mix__(1, 2) void v41f_wv_o_proj_kernel(WvOProjArgs) {
+    asc_init();
+    v41f_wv_o_proj_body<BLOCK_M, kSingleMBlock>(get_replicated_args<WvOProjArgs>());
 }
 
 } // namespace deep_gemm::experimental
