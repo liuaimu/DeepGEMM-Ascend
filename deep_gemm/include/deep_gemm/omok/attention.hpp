@@ -15,6 +15,46 @@ __aicore__ inline FastDivMod divisor(uint32_t d) {
     return __builtin_bit_cast(FastDivMod, (Pair{uint32_t(((1ull << (31+bits)) + d-1)/d),bits-1}));
 }
 
+// FlashMLA normally exits its own kernel with all empty-buffer tokens
+// returned. The following Wv/O stages reuse these IDs in the same launch.
+// Consume each primed token once, including slots untouched by a short row.
+template<class K>
+__aicore__ inline void retire_mla_events() {
+    using Cross = typename K::CrossCoreFlags;
+    using Cube = typename K::CubeCoreFlags;
+    using Vector = typename K::VectorCoreFlags;
+    asc_sync_pipe(PIPE_ALL);
+    if DG_IS_AIC {
+        #pragma unroll
+        for (uint32_t i = 0; i < K::NUM_L1_Q_BUFS; ++i)
+            asc_sync_wait(PIPE_MTE1, PIPE_MTE2, event_t(Cube::L1_Q_EMPTY + i));
+        #pragma unroll
+        for (uint32_t sub = 0; sub < 2; ++sub) {
+            wait_intra_block(PIPE_FIX, sub, Cross::UBUF_P_EMPTY);
+            #pragma unroll
+            for (uint32_t i = 0; i < K::NUM_OUTPUT_FRAG_BUFS; ++i)
+                wait_intra_block(PIPE_FIX, sub, Cross::UBUF_O_FRAG_EMPTY + i);
+            #pragma unroll
+            for (uint32_t i = 0; i < K::NUM_OUTPUT_FRAGS; ++i)
+                wait_intra_block(PIPE_FIX, sub, Cross::UBUF_O_ACCUM_EMPTY + i);
+            #pragma unroll
+            for (uint32_t i = 0; i < K::NUM_UB_Q_FRAG_BUFS; ++i)
+                wait_intra_block(PIPE_MTE1, sub, Cross::UBUF_Q_FRAG_EMPTY + i);
+        }
+    } else {
+        wait_intra_block(PIPE_MTE3, 0, Cross::L1_S_EMPTY);
+        #pragma unroll
+        for (uint32_t i = 0; i < K::NUM_L1_KV_BUFS; ++i)
+            wait_intra_block(PIPE_MTE3, 0, Cross::L1_KV_BUF_EMPTY + i);
+        #pragma unroll
+        for (uint32_t i = 0; i < K::NUM_ROPE_COS_SIN_BUFS; ++i)
+            asc_sync_wait(PIPE_V, PIPE_MTE2, event_t(Vector::ROPE_COS_SIN_BUF_EMPTY + i));
+        #pragma unroll
+        for (uint32_t i = 0; i < K::NUM_UB_Q_FRAG_BUFS; ++i)
+            asc_sync_wait(PIPE_MTE3, PIPE_V, event_t(Vector::Q_FRAG_BUF_EMPTY + i));
+    }
+}
+
 template<bool FP4, bool Norm>
 __aicore__ inline void mla(Record p, Record l, uint32_t rows, I32 positions, I32 indices, int window) {
     using namespace ascend::prefill::sparse_fwd;
@@ -47,6 +87,7 @@ __aicore__ inline void mla(Record p, Record l, uint32_t rows, I32 positions, I32
     }
     const typename K::AuxParams aux{divisor(a.page_block_size), divisor(l[CA] ? a.extra_page_block_size : 2)};
     K::sparse_attn_fwd_kernel_devfunc(a, aux);
+    retire_mla_events<K>();
     Barrier{}();
 }
 
