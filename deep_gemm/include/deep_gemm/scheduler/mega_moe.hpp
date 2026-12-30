@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef DG_NATIVE_L1_LOOKAHEAD
+#define DG_NATIVE_L1_LOOKAHEAD 4
+#endif
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -53,7 +57,7 @@ struct ExpertCursor {
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kOverlapSharedDispatch = false, bool kNativePull = false>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true) {
@@ -90,7 +94,18 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                constexpr uint32_t lookahead = kNativePull ? DG_NATIVE_L1_LOOKAHEAD * num_local_n_blocks[0] :
+                    kLowLatency or kOverlapSharedDispatch ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain;
+                // DeepSeek EP8 decode, 48 to 96 expected routed rows per local expert.
+                // Keep the decision rank-local and identical across AIC and AIV task replay.
+                constexpr bool deepseek_decode = kLowLatency and not kNativePull and
+                    kConfig.num_ranks == 8 and kConfig.num_experts == 384 and kConfig.num_topk == 6 and
+                    kConfig.hidden == 5120 and kConfig.intermediate_hidden == 2304 and
+                    kConfig.num_shared_experts == 1 and kConfig.shared_w8a8 and
+                    kConfig.linear1_fp4 and kConfig.linear2_fp4;
+                const bool medium_decode = deepseek_decode and num_shared_tokens >= 384 and num_shared_tokens <= 768;
+                const uint32_t lead = medium_decode ? kNumAICoresPerDomain * 3 / 2 : lookahead;
+                is_linear1 = l1_base < required_linear1_task_end + lead;
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
