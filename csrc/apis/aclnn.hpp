@@ -287,9 +287,15 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
-    DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
-    ));
+    // Some CANN 9.3 headers expose cubeMathType before the workspace arguments.
+    const auto query_workspace = [&](auto query) {
+        if constexpr (std::is_invocable_v<decltype(query), aclTensor*, aclTensor*, const aclScalar*,
+                                           const aclScalar*, bool, const char*, int8_t, uint64_t*, aclOpExecutor**>)
+            return query(t_a, t_d, nullptr, zero, false, "full", 0, &ws_size, &executor);
+        else
+            return query(t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor);
+    };
+    DJ_ACL_CHECK(query_workspace(aclnnGemmSyrkGetWorkspaceSize));
 
     void* ws_ptr = nullptr;
     torch::Tensor ws_tensor;
