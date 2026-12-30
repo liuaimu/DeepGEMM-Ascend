@@ -85,7 +85,10 @@ static void __instantiate() {{
         static_cast<float*>(ptr(30, torch::kFloat32)), // confidence_rates
         static_cast<uint32_t>(fields[11]->size(1)), fields[9] ? static_cast<uint32_t>(fields[9]->size(1)) : 0u};
     auto kernel = jit->compile("dsv41_flash_omok", code, opts);
-    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 32, .num_ubuf_bytes = 248 * 1024}, descriptor.data_ptr(), io);
+    // Each stage addresses the same UB arena at offset zero. There is no
+    // external dynamic UB array. A second reservation for standalone TopK
+    // exceeds the launch limit together with MIX metadata and the VF stack.
+    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 32}, descriptor.data_ptr(), io);
 }
 
 static void register_apis(pybind11::module_& m) {
