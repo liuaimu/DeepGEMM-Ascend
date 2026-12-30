@@ -1,5 +1,6 @@
 #pragma once
 #include <deep_gemm/omok/round.hpp>
+#include <deep_gemm/ascend.hpp>
 
 namespace deep_gemm::omok {
 

@@ -27,7 +27,7 @@ static void submit(const Tensor& descriptor, const std::vector<std::optional<Ten
     const deep_jit::Ascend::CompilerOptions opts{.extra_bisheng_flags = {
         "-DFLASH_MLA_IS_BUILD_ON_ASCEND", "-I" + src.string(), "-I" + (src / "3rdparty/kerutils/include").string(),
         "-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false",
-        "-mllvm", "-cce-aicore-dcpreload-args=false"}};
+        "-mllvm", "-cce-vf-stack-size=1024"}};
     const auto code = std::format(R"(
 // FlashMLA {}
 #include <deep_gemm/omok/kernel.hpp>

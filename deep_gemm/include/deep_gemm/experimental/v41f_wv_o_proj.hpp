@@ -105,7 +105,7 @@ __simd_vf__ inline void vf_quantize_mid(__ubuf__ bfloat16_t* values, __ubuf__ ui
 
 // Repack ND tiles into padded NZ columns without writing the padded row
 template <uint32_t kNumRows, uint32_t kCols>
-__simd_vf__ inline void vf_nd_to_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
+__simd_vf__ inline void wv_vf_nd_to_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
     constexpr uint32_t kPitchRows = kNumRows + 1;
     const auto mask = asc_create_mask_b8(PAT_ALL);
 
@@ -524,7 +524,7 @@ __aicore__ inline void v41f_wv_o_proj_body(const WvOProjArgs& args) {
                 send_o(ub_o_raw[raw_stage_idx].ptr());
             } else {
                 wait<PIPE_MTE3, PIPE_V>(kONZEmpty, nz_stage_idx);
-                vf_nd_to_nz<kHalfNO, BLOCK_K>(ub_o_raw[raw_stage_idx].ptr(), ub_o_nz[nz_stage_idx].ptr());
+                wv_vf_nd_to_nz<kHalfNO, BLOCK_K>(ub_o_raw[raw_stage_idx].ptr(), ub_o_nz[nz_stage_idx].ptr());
             }
             notify<kOConsumer, PIPE_MTE2>(kORawEmpty, raw_stage_idx);
             if constexpr (not kONZ)
@@ -561,7 +561,7 @@ __aicore__ inline void v41f_wv_o_proj_body(const WvOProjArgs& args) {
                 send_wv(wv_raw_ptr(raw_stage_idx));
             } else {
                 wait<PIPE_MTE3, PIPE_V>(kWvNZEmpty, ub_stage_idx);
-                vf_nd_to_nz<kHalfNWv, BLOCK_K>(wv_raw_ptr(raw_stage_idx), ub_wv_nz[ub_stage_idx].ptr());
+                wv_vf_nd_to_nz<kHalfNWv, BLOCK_K>(wv_raw_ptr(raw_stage_idx), ub_wv_nz[ub_stage_idx].ptr());
             }
             notify<kWvConsumer, PIPE_MTE2>(kWvRawEmpty, raw_stage_idx);
             if constexpr (not kWvNZ)

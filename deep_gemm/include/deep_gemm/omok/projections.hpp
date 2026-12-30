@@ -6,6 +6,9 @@
 #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
 #include <deep_gemm/m2_prepare.hpp>
 #include <simt_api/asc_simt.h>
+#include <simt_api/device_functions.h>
+#include <simt_api/common_functions.h>
+#include <simt_api/asc_bf16.h>
 
 namespace deep_gemm::omok {
 

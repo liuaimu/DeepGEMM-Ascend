@@ -161,7 +161,7 @@ struct Device {
 };
 
 template<int Batch>
-__global__ __mix__(1,2) void dsv41_flash_omok(Record plan, Io io) {
+__global__ __mix__(1,2) void dsv41_flash_omok(__gm__ const uint64_t* plan, Io io) {
     asc_init();
     Device<Batch> d{plan,plan+PlanWords,io};
     run_round<Batch>(d);
