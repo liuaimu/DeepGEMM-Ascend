@@ -659,6 +659,12 @@ __aicore__ inline void run_paged_sparse_mqa_logits(
                     mqa_topk::finish_row(nullptr, nullptr, packed, dst, valid, topk);
                 } else if (info & kSplitRowFlag) {
                     auto* scores = ub_q_block_logits.ptr();
+                    if constexpr (kRetire) {
+                        // A preceding short row can still be draining packed indices
+                        // through MTE3. finish_row returns that storage to V, not MTE2.
+                        asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                        asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID4);
+                    }
                     copy_gm_to_ub(scores, workspace + static_cast<uint64_t>(row) * work_stride,
                                   1, valid, valid * sizeof(bfloat16_t));
                     asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID4);

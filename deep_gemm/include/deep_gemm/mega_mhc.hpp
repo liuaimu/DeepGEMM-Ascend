@@ -13,7 +13,7 @@ template <
     bool kIsSFRowMajor = false, bool kStoreBF16 = true, bool kStoreFP8 = true,
     uint32_t kEpilogueBlockM = 16, bool kMixOnTailAIVs = false,
     uint32_t BLOCK_M = layout::mega_mhc::BLOCK_M, bool kSplitNormQuant = false, bool kFullMBlocks = false,
-    typename Gate = void
+    typename Gate = void, uint32_t kNormBlockUBBaseBytes = 0
 >
 __aicore__ __forceinline__ void run_mega_mhc(const KernelArgs& args) {
     static_assert(BLOCK_M == 16 or BLOCK_M == 32);
@@ -484,7 +484,8 @@ __aicore__ __forceinline__ void run_mega_mhc(const KernelArgs& args) {
         constexpr uint32_t kNormQuantBudgetPerMainStep = SUB_BLOCK_M * BLOCK_H;
         using NormQuant = NormQuantEpilogue<
             SHAPE_H, kEpilogueBlockM, NORM_BLOCK_H, BLOCK_H, kNumKSplits, kUBEndOffset,
-            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM, kSplitNormQuant>;
+            kNumAIVCores, kBufEndOffset, kIsSFRowMajor, kStoreBF16, kStoreFP8, kRMSSqrSumBlockM,
+            kSplitNormQuant, kNormBlockUBBaseBytes>;
         using Mix = MixEpilogue<
             SHAPE_H, kNumHCOutputs, kEpilogueBlockM, kNumRoutes, kNumKSplits,
             kNumAIVCores, aligned(NormQuant::get_ub_end_offset(), sizeof(vector_float))>;

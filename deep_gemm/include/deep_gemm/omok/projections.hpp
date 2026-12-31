@@ -14,8 +14,10 @@ namespace deep_gemm::omok {
 
 __simt_vf__ __aicore__ __launch_bounds__(256) inline void transpose_sf(
         Scale src, Scale dst, uint32_t m, uint32_t k, uint32_t aiv) {
+    // MTE3 refills PackedSF. The transpose also changes the writer of each
+    // SF slot when successive projections have different K (e.g. WQA/WQB).
     for (uint32_t i = aiv*wave + threadIdx.x; i < m*k; i += workers)
-        dst[(i%k)*m + i/k] = src[i];
+        asc_stcg(dst + (i % k) * m + i / k, asc_ldcg(src + i));
 }
 
 // Reuse the same MX32 conversion as the shared expert. GEMM expects column
@@ -51,14 +53,14 @@ __simt_vf__ __aicore__ __launch_bounds__(256) inline void rms_rows(
     for (uint32_t row = (aiv*wave + threadIdx.x)/32; row < rows; row += workers/32) {
         float sum = 0;
         for (uint32_t i = lane; i < channels; i += 32) {
-            float v = __bfloat162float(input[row*stride+i]);
+            float v = __bfloat162float(asc_ldcg(input+row*stride+i));
             sum += v*v;
         }
         for (uint32_t d = 16; d; d >>= 1) sum += asc_shfl_xor(sum, d);
         float factor = 1.f / sqrtf(sum/channels + eps);
         for (uint32_t i = lane; i < channels; i += 32)
             output[row*channels+i] = __float2bfloat16_rn(
-                __bfloat162float(input[row*stride+i])*factor*__bfloat162float(gamma[i]));
+                __bfloat162float(asc_ldcg(input+row*stride+i))*factor*__bfloat162float(gamma[i]));
     }
 }
 

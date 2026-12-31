@@ -35,11 +35,11 @@ __simt_vf__ __aicore__ __launch_bounds__(256) inline void lookup(
 __simt_vf__ __aicore__ __launch_bounds__(256) inline void snapshot(
         BF residual, BF x, BF features, BF shared, int feature, bool save, uint32_t rows, uint32_t aiv) {
     for (uint32_t i=aiv*wave+threadIdx.x; i<rows*hidden; i+=workers) {
-        if (save) shared[i]=x[i];
+        if (save) shared[i]=asc_ldcg(x+i);
         if (feature>=0) {
             uint32_t row=i/hidden, col=i%hidden;
             float v=0.f;
-            for (int k=0;k<4;++k) v+=__bfloat162float(residual[(row*4+k)*hidden+col]);
+            for (int k=0;k<4;++k) v+=__bfloat162float(asc_ldcg(residual+(row*4+k)*hidden+col));
             features[(row*3+feature)*hidden+col]=__float2bfloat16_rn(0.25f*v);
         }
     }

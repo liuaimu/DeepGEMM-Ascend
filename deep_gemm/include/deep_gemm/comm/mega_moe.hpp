@@ -128,9 +128,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             asc_syncthreads();
             const uint32_t routes = num_tokens * kConfig.num_topk;
+            // The preceding Gate stores into the same GM slots via MTE3 on
+            // every layer. Use L2 reads for both consumers of that handoff.
             if (dst == 0) {
                 for (uint32_t r = thread_idx; r < routes; r += layout::kNumDispatchThreads) {
-                    const auto id = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, r);
+                    const auto id = asc_ldcg(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, r));
                     assert(id == ~uint32_t{0} || id < kConfig.num_experts);
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, r) = id == ~uint32_t{0}
                         ? ~uint32_t{0} : ((id / kNumExpertsPerRank) << 24) | 0x00ffffffu;
@@ -145,10 +147,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 uint32_t count = 0;
                 #pragma clang loop unroll(disable)
                 for (uint32_t r = 0; r < routes; ++r) {
-                    const auto id = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, r);
+                    const auto id = asc_ldcg(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, r));
                     if (id != expert) continue;
                     assert(count < layout::kNumFastSrcSlotsPerExpert);
-                    const auto weight = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, r);
+                    const auto weight = asc_ldcg(kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, r));
                     const auto slot = kConfig.get_src_metadata_idx(thread_idx, rank_idx, count, layout::kNumFastSrcSlotsPerExpert);
                     asc_stcg(kWorkspace.fast_src_metadata.get_ptr(remote, slot),
                              (static_cast<uint64_t>(weight) << 32) | layout::kRecordArrivalBit | r);

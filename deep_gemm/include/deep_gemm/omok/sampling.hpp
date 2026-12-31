@@ -15,13 +15,14 @@ __simt_vf__ __aicore__ __launch_bounds__(256) inline void reduce_logits(
         if constexpr (Final) {
             for (int i=lane; i<parts; i+=32) {
                 auto v = partial+b*parts+i;
-                a = merge(a,{v->high,v->sum,v->id});
+                a = merge(a,{asc_ldcg(&v->high),asc_ldcg(&v->sum),asc_ldcg(&v->id)});
             }
         } else {
             const int row = step < 0 ? b : b*steps + step;
             for (int i=job%parts*32+lane; i<vocab; i+=parts*32) {
-                float z = scores[row*vocab+i];
-                if (step >= 0) z += correction[b*vocab+i];
+                // Target and Draft reuse Logits. Each Markov step replaces Corrections.
+                float z = asc_ldcg(scores+row*vocab+i);
+                if (step >= 0) z += asc_ldcg(correction+b*vocab+i);
                 a = merge(a,{z,1.f,i});
             }
         }
@@ -82,16 +83,17 @@ __simt_vf__ __aicore__ __launch_bounds__(256) inline void save_draft(
         const bool live=io.sampled_token_ids[b]>=0;
         float z=0.f;
         for (uint32_t c=lane; c<hidden; c+=32)
-            z += __bfloat162float(pre_norm[row*hidden+c])*__bfloat162float(weight[c]);
+            z += __bfloat162float(asc_ldcg(pre_norm+row*hidden+c))*__bfloat162float(weight[c]);
         for (uint32_t c=lane; c<markov_rank; c+=32)
-            z += __bfloat162float(emb[b*markov_rank+c])*__bfloat162float(weight[hidden+c]);
+            z += __bfloat162float(asc_ldcg(emb+b*markov_rank+c))*__bfloat162float(weight[hidden+c]);
         for (int d=16; d; d/=2) z+=asc_shfl_xor(z,d);
         if (lane==0) {
             float prob=1.f/(1.f+expf(-fminf(60.f,fmaxf(-60.f,z*inv_temp))));
-            io.predict_token_ids[row]=live ? best[b] : -1;
+            const int winner=asc_ldcg(best+b);
+            io.predict_token_ids[row]=live ? winner : -1;
             io.confidence_rates[row]=live && !stopped[b] ? prob : 0.f;
             if (live && dst>=0) {
-                tokens[dst]=best[b];
+                tokens[dst]=winner;
                 confidence[dst]=prob;
             }
         }
@@ -99,9 +101,11 @@ __simt_vf__ __aicore__ __launch_bounds__(256) inline void save_draft(
     for (int i=aiv*wave+threadIdx.x; i<batch*vocab; i+=workers) {
         int b=i/vocab, dst=pool_row(io.mtp_info_write_slots[b],slots,j);
         if (dst<0 || io.sampled_token_ids[b]<0) continue;
-        const int row=(b*steps+j)*vocab, winner=best[b];
-        const float top=scores[row+winner]+correction[b*vocab+winner];
-        pool[uint64_t(dst)*vocab+i%vocab]=(scores[row+i%vocab]+correction[i]-top)+logp[b];
+        // Only the reducing warps publish best/logp. Every AIV consumes them
+        // again for the next step at the same addresses.
+        const int row=(b*steps+j)*vocab, winner=asc_ldcg(best+b);
+        const float top=asc_ldcg(scores+row+winner)+asc_ldcg(correction+b*vocab+winner);
+        pool[uint64_t(dst)*vocab+i%vocab]=(asc_ldcg(scores+row+i%vocab)+asc_ldcg(correction+i)-top)+asc_ldcg(logp+b);
     }
 }
 

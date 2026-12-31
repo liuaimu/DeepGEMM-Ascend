@@ -2,6 +2,8 @@
 
 python tests/omok/check_components_npu.py --compile
 python tests/omok/check_components_npu.py --local
+python tests/omok/check_components_npu.py --hc-only --rows 96 80 --hc-extra-layers 4 8
+torchrun --standalone --nproc-per-node=8 tests/omok/check_components_npu.py --ffn-only
 torchrun --standalone --nproc-per-node=8 tests/omok/check_components_npu.py
 """
 import argparse
@@ -20,6 +22,7 @@ from deep_gemm.omok_moe import pack_ffn
 from deep_gemm.omok_paged_mqa import pack_paged_mqa
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def compile_kernels():
@@ -43,7 +46,9 @@ def compile_kernels():
         _C.set_dry_run(saved)
 
 
-def check_hc(rows):
+def check_hc(rows, *, diagnostic=False, extra_layers=None):
+    from hc_diagnostics import final_outputs, native_pairs, run_cases
+
     from test_mega_mhc import make_inputs, make_outputs, run_mega_mhc
 
     a, b = [make_inputs(rows, 5120, seed)[0] for seed in (102, 103)]
@@ -64,24 +69,23 @@ def check_hc(rows):
     a["comb_res_mix"].copy_(torch.eye(4, dtype=torch.float32, device="npu").expand(rows, -1, -1))
     a["shifted_prev_mix"].zero_()
     a["shifted_prev_mix"][:, 0] = 1
-    left = make_outputs(a, "col", "bf16")
-    run_mega_mhc(a, left)
-    b.update(x=left["y_bf16"], residual=left["new_residual"], post_mix=left["new_post_mix"],
-             comb_res_mix=left["new_comb_res_mix"], shifted_prev_mix=left["new_prev_mix"])
-    right = make_outputs(b, "col", "bf16")
-    run_mega_mhc(b, right)
-    ref = torch.einsum("tij,tih->tjh", right["new_comb_res_mix"], right["new_residual"].float())
-    ref = (ref + right["new_post_mix"] * right["y_bf16"].float().unsqueeze(1)).bfloat16()
-    merged = (ref.float() * right["new_prev_mix"]).sum(1).bfloat16()
-    scratch = torch.empty(scratch_bytes(rows), device="npu", dtype=torch.uint8)
-    for fused in (True, False):
-        x, residual = seed.clone(), torch.empty_like(ref)
-        scratch.fill_(0xff)
+
+    def native(inputs):
+        outputs = make_outputs(inputs, "col", "bf16")
+        run_mega_mhc(inputs, outputs)
+        return outputs
+
+    def launch(residual, x, scratch, fused):
         _C._omok_hc_check(records, residual, x, scratch, fused)
-        for got, expected in ((x, merged), (residual, ref)):
-            error = ((got.float() - expected.float()).norm() / expected.float().norm()).item()
-            if not error < 0.01:
-                raise AssertionError(f"HC rows={rows} fused={fused} rel_l2={error}")
+
+    if extra_layers is None:
+        extra_layers = (4, 8) if rows == 96 else ()
+    for layers, left, right in native_pairs(a, b, native, extra_layers):
+        # Only the test record uses this slot. The two-layer case retains pack_hc's zero.
+        if layers != 2:
+            records[11] = layers
+        run_cases(launch, seed, scratch_bytes(rows), left, right, final_outputs(right),
+                  diagnostic=diagnostic, layers=layers)
 
 
 def check_paged(batch, stride):
@@ -127,7 +131,10 @@ def check_paged(batch, stride):
             ids = torch.arange(0, n, device="cpu") if n <= 512 else torch.arange(high, high+512, device="cpu")
             expected = torch.full((512,), -1, dtype=torch.int32, device="cpu")
             expected[:ids.numel()] = table[r, ids//size]*size + ids % size
-            torch.testing.assert_close(actual[i, r], expected.sort().values)
+            torch.testing.assert_close(
+                actual[i, r], expected.sort().values,
+                msg=lambda msg: f"batch={batch} stride={stride} mode={i} row={r} length={n}\n{msg}",
+            )
 
 
 def check_ffn(case, batch, draft):
@@ -195,7 +202,16 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--compile", action="store_true")
     group.add_argument("--local", action="store_true")
+    group.add_argument("--hc-only", action="store_true", help="single-device HC diagnostics, no HCCL")
+    group.add_argument("--ffn-only", action="store_true", help="eight-rank Target and Draft FFN parity")
+    parser.add_argument("--rows", nargs="+", type=int, help="token rows for --hc-only (default 96)")
+    parser.add_argument("--hc-extra-layers", nargs="+", type=int, choices=(4, 8),
+                        help="also replay these sublayer counts (default 4 and 8 for 96 rows)")
     args = parser.parse_args()
+    if args.hc_extra_layers and not args.hc_only:
+        parser.error("--hc-extra-layers requires --hc-only")
+    if args.rows and (not args.hc_only or not all(1 <= n <= 384 for n in args.rows)):
+        parser.error("--rows requires --hc-only and row counts in [1,384]")
     # The JIT queries the current ACL device on first access, even in dry-run mode.
     rank = int(os.environ.get("LOCAL_RANK", 0))
     torch.npu.set_device(rank)
@@ -204,16 +220,24 @@ def main():
         compile_kernels()
         print("JIT compile only passed")
         return
+    if args.hc_only:
+        for rows in args.rows or [96]:
+            check_hc(rows, diagnostic=True, extra_layers=args.hc_extra_layers)
+            print(f"HC diagnostic passed rows={rows}", flush=True)
+        return
     if not args.local:
+        if args.ffn_only:
+            torch.manual_seed(8420 + rank)
         dist.init_process_group("hccl")
         if dist.get_world_size() != 8:
             raise RuntimeError("FFN parity requires 8 ranks")
     try:
-        for batch in (16, 32, 48):
-            check_hc(batch*6)
-            check_hc(batch*5)
-            check_paged(batch, 114048)
-        check_paged(16, 8704)
+        if not args.ffn_only:
+            for batch in (16, 32, 48):
+                check_hc(batch*6)
+                check_hc(batch*5)
+                check_paged(batch, 114048)
+            check_paged(16, 8704)
         if not args.local:
             from test_mega_moe import MegaMoECase
             def case(experts, k, base=None):
@@ -222,8 +246,11 @@ def main():
             target = case(416, 6)
             draft = case(160, 3, target.buffer)
             for batch in (16, 32, 48):
-                check_ffn(target, batch, False)
-                check_ffn(draft, batch, True)
+                for is_draft, model in ((False, target), (True, draft)):
+                    check_ffn(model, batch, is_draft)
+                    if args.ffn_only:
+                        dist.barrier()
+                        print(f"FFN parity passed rank={rank} batch={batch} draft={is_draft}", flush=True)
             dist.barrier()
             draft.destroy()
             target.destroy()

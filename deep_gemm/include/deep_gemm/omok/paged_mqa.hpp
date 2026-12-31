@@ -31,7 +31,8 @@ __simt_vf__ __launch_bounds__(256) inline void restore(
     for (uint32_t i = aiv * 256 + threadIdx.x; i < rows * 512; i += kNumAIVs * 256) {
         const uint32_t row = i / 512;
         // query_indices groups consecutive queries. It is not an index into the expanded table.
-        out[i] = valid[row] ? physical_slot(out[i], lengths[row], info ? info[row] & 65535u : 0u,
+        out[i] = asc_ldcg(valid+row) ? physical_slot(asc_ldcg(out+i), asc_ldcg(lengths+row),
+            info ? asc_ldcg(info+row) & 65535u : 0u,
             blocks ? blocks + row * 2048 : nullptr, table + static_cast<uint64_t>(row) * cols,
             cols, pages, page) : -1;
     }
@@ -81,10 +82,15 @@ __aicore__ inline void run(Record r, Query q, __gm__ bfloat16_t* weights, const 
     } else if (mode == First) {
         if DG_IS_AIV {
             using Stats = deep_gemm::layout::paged_sparse_mqa_logits::QBlockStats;
-            // Reuse score UB storage. An additional static array would occupy another 193 KiB.
-            auto* work = reinterpret_cast<__ubuf__ uint32_t*>(0);
-            auto* header = reinterpret_cast<__ubuf__ paged_sparse_mqa_logits_metadata::LocalHeader*>(
-                (24 * 2048 + 256) * sizeof(uint32_t));
+            // SIMT checks LDS/STS against the declared UB size. A raw pointer
+            // at zero alone does not reserve the storage for plan_range.
+            // The following sparse score path reuses this region after the fence.
+            using Header = paged_sparse_mqa_logits_metadata::LocalHeader;
+            constexpr uint32_t work_words = 24 * 2048 + 256;
+            constexpr uint32_t bytes = deep_gemm::layout::sparse_mqa::kSparseUBBytes;
+            static_assert(work_words * sizeof(uint32_t) + sizeof(Header) <= bytes);
+            alignas(32) __ubuf__ uint32_t work[bytes / sizeof(uint32_t)];
+            auto* header = reinterpret_cast<__ubuf__ Header*>(work + work_words);
             paged_sparse_mqa_logits_metadata::run_paged_sparse_mqa_prepare<2048, 8, 128, 512, 64>(
                 aiv, work, header, ptr<int32_t>(r, Blocks), lengths, requests, io.block_tables, ptr<uint32_t>(r, Physical),
                 ptr<uint16_t>(r, Mapping), reinterpret_cast<__gm__ Stats*>(scratch),

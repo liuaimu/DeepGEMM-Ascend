@@ -12,7 +12,8 @@ template <
     uint32_t SHAPE_H, uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
     uint32_t kNumKSplits, uint32_t kMainUBEndOffset, uint32_t kNumAIVCores,
     uint32_t kBufOffset, bool kIsSFRowMajor,
-    bool kStoreBF16, bool kStoreFP8, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant
+    bool kStoreBF16, bool kStoreFP8, uint32_t kRMSSqrSumBlockM, bool kSplitNormQuant,
+    uint32_t kBlockUBBaseBytes = 0
 >
 struct NormQuantEpilogue {
     // Computation and task partitioning
@@ -22,7 +23,8 @@ struct NormQuantEpilogue {
     static constexpr uint32_t kNumStepsPerTask = BLOCK_M;
 
     // Block Y and FP8 reuse the main UB region after its final stores complete
-    static constexpr ub_ptr<bfloat16_t> ub_block_y{BLOCK_M, BLOCK_H};
+    static_assert(kBlockUBBaseBytes % sizeof(vector_float) == 0);
+    static constexpr ub_ptr<bfloat16_t> ub_block_y{BLOCK_M, BLOCK_H, kBlockUBBaseBytes};
     static constexpr ub_ptr<float8_e4m3_t> ub_block_fp8{BLOCK_M, BLOCK_H, ub_block_y.offset(1)};
     static constexpr uint32_t kUBOffset = aligned(kMainUBEndOffset > ub_block_fp8.offset(1) ? kMainUBEndOffset : ub_block_fp8.offset(1), sizeof(vector_float));
 
