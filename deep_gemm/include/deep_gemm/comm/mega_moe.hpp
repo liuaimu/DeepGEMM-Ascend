@@ -98,7 +98,7 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 } while (false)
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false>
+template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false, bool kDirectCounts = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -109,7 +109,57 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
 
-    if (core_idx < num_metadata_cores) {
+    if constexpr (kDirectCounts) {
+        // OMOK S6: one lane owns each physical expert for the whole scan.
+        // No UB counters or intermediate route lists survive a stage switch.
+        static_assert(kLowLatency && !kPeerReturn);
+        static_assert(kNumExpertsPerRank <= layout::kNumDispatchThreads);
+        if (core_idx < kConfig.num_ranks) {
+            const uint32_t dst = core_idx;
+            const auto remote = layout::SymBuffer::map(buffer, dst, ub_offsets);
+            const auto previous = __builtin_bit_cast(layout::RetiredState,
+                asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
+            const bool reusable = previous.num_experts == kConfig.num_experts &&
+                kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
+            if (thread_idx == 0 && !reusable) {
+                const auto epoch = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(remote)->epoch);
+                DG_SIMT_WAIT_UNTIL(*epoch >= previous.epoch,
+                    __asc_simt_vf::printf("OMOK metadata retirement timeout: rank=%u peer=%u\n", rank_idx, dst));
+            }
+            asc_syncthreads();
+            const uint32_t routes = num_tokens * kConfig.num_topk;
+            if (dst == 0) {
+                for (uint32_t r = thread_idx; r < routes; r += layout::kNumDispatchThreads) {
+                    const auto id = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, r);
+                    assert(id == ~uint32_t{0} || id < kConfig.num_experts);
+                    *kWorkspace.token_dst_metadata.get_ptr(buffer, r) = id == ~uint32_t{0}
+                        ? ~uint32_t{0} : ((id / kNumExpertsPerRank) << 24) | 0x00ffffffu;
+                }
+                asc_threadfence();
+                asc_syncthreads();
+                if (thread_idx == 0)
+                    *kWorkspace.dispatch_epoch.get_ptr(buffer) = previous.epoch + 1;
+            }
+            if (thread_idx < kNumExpertsPerRank) {
+                const auto expert = dst * kNumExpertsPerRank + thread_idx;
+                uint32_t count = 0;
+                #pragma clang loop unroll(disable)
+                for (uint32_t r = 0; r < routes; ++r) {
+                    const auto id = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, r);
+                    if (id != expert) continue;
+                    assert(count < layout::kNumFastSrcSlotsPerExpert);
+                    const auto weight = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, r);
+                    const auto slot = kConfig.get_src_metadata_idx(thread_idx, rank_idx, count, layout::kNumFastSrcSlotsPerExpert);
+                    asc_stcg(kWorkspace.fast_src_metadata.get_ptr(remote, slot),
+                             (static_cast<uint64_t>(weight) << 32) | layout::kRecordArrivalBit | r);
+                    ++count;
+                }
+                asc_threadfence();
+                asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote, kConfig.get_expert_recv_idx(rank_idx, thread_idx)),
+                         layout::kCountArrivalBit | count);
+            }
+        }
+    } else if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
         const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
         const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
