@@ -3,6 +3,7 @@
 #include <deep_gemm/mega_mhc.hpp>
 #include <simt_api/device_functions.h>
 #include <simt_api/common_functions.h>
+#include <simt_api/asc_bf16.h>
 
 namespace deep_gemm::omok::hc {
 

@@ -36,7 +36,8 @@ static void __instantiate() {{
 }}
 )", draft);
     const deep_jit::Ascend::CompilerOptions opts{
-        .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};
+        .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false",
+                                "-mllvm", "-cce-vf-stack-size=1024"}};
     if (dry) {
         jit->compile_without_load("omok_ffn", code, opts);
         return;
@@ -66,7 +67,9 @@ static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::omok::hc::hc_check<{}>);
 }}
 )", fused);
-    const deep_jit::Ascend::CompilerOptions opts{.optimize_level = "3"};
+    const deep_jit::Ascend::CompilerOptions opts{
+        .optimize_level = "3", .extra_bisheng_flags = {"-mllvm", "-cce-loop-vfcall-specialization=false",
+                                                    "-mllvm", "-cce-vf-stack-size=1024"}};
     if (dry) {
         jit->compile_without_load("omok_hc_check", code, opts);
         return;
@@ -104,12 +107,16 @@ static void __instantiate() {
     auto p = reinterpret_cast<void*>(&deep_gemm::omok::paged_mqa::paged_check<0>);
 }
 )";
+    // Match the full OMOK's static UB layout and VF stack in both check paths.
+    const deep_jit::Ascend::CompilerOptions opts{
+        .extra_bisheng_flags = {"-mllvm", "-cce-loop-vfcall-specialization=false",
+                                "-mllvm", "-cce-vf-stack-size=1024"}};
     if (dry) {
-        jit->compile_without_load("omok_paged_check", code);
+        jit->compile_without_load("omok_paged_check", code, opts);
         return;
     }
-    const auto kernel = jit->compile("omok_paged_check", code);
-    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = kNumAICores, .num_ubuf_bytes = 248 * 1024},
+    const auto kernel = jit->compile("omok_paged_check", code, opts);
+    jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = kNumAICores},
                 records.data_ptr(), q.data_ptr(), sf.data_ptr(), w.data_ptr(), meta.data_ptr(),
                 table.data_ptr(), valid.data_ptr(), out.data_ptr(), scratch.data_ptr(), rows, cols);
 }

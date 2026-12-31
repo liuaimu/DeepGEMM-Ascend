@@ -7,7 +7,7 @@ namespace deep_gemm::omok::paged_mqa {
 
 // One launch reuses the event IDs and the FIRST snapshot with three different queries.
 template <int>
-__global__ __mix__(1, 2) void paged_check(Record records, __gm__ uint8_t* q, __gm__ int16_t* sf,
+__global__ __mix__(1, 2) void paged_check(__gm__ const uint64_t* records, __gm__ uint8_t* q, __gm__ int16_t* sf,
         __gm__ bfloat16_t* weights, __gm__ int32_t* meta, __gm__ int32_t* tables, __gm__ uint8_t* valid,
         __gm__ int32_t* out, __gm__ uint8_t* scratch, uint32_t rows, uint32_t cols) {
     asc_init();

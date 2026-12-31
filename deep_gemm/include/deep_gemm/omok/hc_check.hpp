@@ -8,7 +8,8 @@ namespace deep_gemm::omok::hc {
 // A deterministic two-sublayer replay. Use the preceding normalized output
 // as the branch input; leave both the final trunk and the LM input observable.
 template <bool Fused>
-__global__ __mix__(1, 2) void hc_check(Record record, Trunk residual, Trunk x, Scratch scratch, uint32_t rows) {
+__global__ __mix__(1, 2) void hc_check(__gm__ const uint64_t* record, __gm__ bfloat16_t* residual,
+                                      __gm__ bfloat16_t* x, __gm__ uint8_t* scratch, uint32_t rows) {
     asc_init();
     const Barrier sync{};
     expand(residual, x, rows, sync);

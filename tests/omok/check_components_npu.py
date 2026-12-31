@@ -196,13 +196,14 @@ def main():
     group.add_argument("--compile", action="store_true")
     group.add_argument("--local", action="store_true")
     args = parser.parse_args()
+    # The JIT queries the current ACL device on first access, even in dry-run mode.
+    rank = int(os.environ.get("LOCAL_RANK", 0))
+    torch.npu.set_device(rank)
     dg.set_num_sms(32)
     if args.compile:
         compile_kernels()
         print("JIT compile only passed")
         return
-    rank = int(os.environ.get("LOCAL_RANK", 0))
-    torch.npu.set_device(rank)
     if not args.local:
         dist.init_process_group("hccl")
         if dist.get_world_size() != 8:
