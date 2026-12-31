@@ -117,7 +117,9 @@ __aicore__ inline void run(const Args& a, uint32_t rows, const Barrier& barrier)
     mega_moe::run_mega_moe<P::ranks, P::physical, 1, P::capacity, P::topk,
                            P::hidden, P::intermediate, P::low_latency, P::progress, bfloat16_t,
                            P::fused_rmsnorm, P::linear1_fp4, P::linear2_fp4,
-                           P::shared_w8a8, P::direct_routed_fp4>(
+                           P::shared_w8a8, P::direct_routed_fp4,
+                           false, false, false, false, false, false, false,
+                           /*kResidentOffsets=*/true>(
         a.y, a.expert_count, a.weights, rows, a.activation_clamp, 10.f, 10.f,
         a.sym, nullptr, 0.f);
     retire<Draft>();
