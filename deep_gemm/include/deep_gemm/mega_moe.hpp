@@ -1713,7 +1713,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           bool kLinear1FP4 = false, bool kLinear2FP4 = false, bool kSharedW8A8 = false, bool kDirectRoutedFP4 = false,
           bool kOverlapSharedDispatch = false, bool kShortRoutedK = false, bool kRoutedW8A8 = false, bool kSiTUGLU = false, bool kM2Projected = false,
-          bool kBalanceDecodeRows = false, bool kPeerReturn = false, bool kResidentOffsets = false>
+          bool kBalanceDecodeRows = false, bool kPeerReturn = false>
 __aicore__ __forceinline__ void run_mega_moe(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, float gate_beta, float up_beta,
                                             layout::SymBuffer sym_buffer,
@@ -1758,22 +1758,14 @@ __aicore__ __forceinline__ void run_mega_moe(__gm__ rmsnorm_type* output, __gm__
     const uint32_t aiv_idx = 2 * core_idx + subblock_idx;
 
     // Launch metadata before initializing the later reduction state.
+    alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
     if (subblock_idx == 0) {
-        if constexpr (kResidentOffsets) {
-            // The persistent MIX kernel reuses UB across stages. Read the
-            // immutable registered peer table directly in the metadata VF.
-            asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn, __gm__ int64_t*>>(
-                dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-                core_idx, sym_buffer.offsets, cumulative_local_expert_recv_stats);
-        } else {
-            alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
-            copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
-            notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-            wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-            asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn, __ubuf__ const int64_t*>>(
-                dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-                core_idx, ub_offsets, cumulative_local_expert_recv_stats);
-        }
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
+        notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+        wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kPeerReturn>>(
+            dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish

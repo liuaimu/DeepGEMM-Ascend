@@ -86,8 +86,13 @@ __aicore__ inline void mla(Record p, Record l, uint32_t rows, I32 positions, I32
         a.stride_extra_indices_b = a.stride_extra_indices_s_q = 512;
     }
     const typename K::AuxParams aux{divisor(a.page_block_size), divisor(l[CA] ? a.extra_page_block_size : 2)};
+    // FlashMLA enables scalar caching of UB reads (CTRL[49]). Gate and
+    // metadata consume UB written by the vector and DMA pipes immediately.
+    const uint64_t saved_ctrl = asc_get_ctrl();
     K::sparse_attn_fwd_kernel_devfunc(a, aux);
     retire_mla_events<K>();
+    asc_sync_pipe(PIPE_ALL);
+    asc_set_ctrl(saved_ctrl);
     Barrier{}();
 }
 

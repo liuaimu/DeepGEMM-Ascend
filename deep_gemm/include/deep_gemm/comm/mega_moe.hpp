@@ -98,10 +98,10 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
 } while (false)
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false, typename OffsetPtr = __ubuf__ const int64_t*>
+template <const auto& kWorkspace, bool kLowLatency, bool kPeerReturn = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     OffsetPtr peer_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
@@ -134,7 +134,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
             for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
-                const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, peer_offsets);
+                const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
                 DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= next_epoch - 1,
                     __asc_simt_vf::printf("MegaMoE prior retirement timeout: rank=%u core=%u peer=%u expected=%llu current=%llu\n",
@@ -165,7 +165,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         }
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
-                const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, peer_offsets);
+                const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
                 asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base, kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)), layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
             }
         };
@@ -182,7 +182,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 assert(num_send_tokens <= layout::kNumFastSrcSlotsPerExpert);
             const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
             const uint32_t local_expert_idx = expert_idx % kNumExpertsPerRank;
-            const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, peer_offsets);
+            const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
             // Ship route weights with indices to avoid per-route remote Scalar reads
@@ -285,7 +285,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 const uint32_t src_slot_idx = src_m_idx - (src_rank_idx ? ub_src_m_end[src_rank_idx - 1] : 0);
                 const uint64_t token_metadata = *kWorkspace.src_token_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(local_expert_idx, src_rank_idx, src_slot_idx));
-                const auto src_base = layout::SymBuffer::map(buffer, src_rank_idx, peer_offsets);
+                const auto src_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets);
                 *kWorkspace.token_dst_metadata.get_ptr(src_base, static_cast<uint32_t>(token_metadata)) = (rank_idx << 24) | (pool_block_begin + expert_m_block_idx);
             }
             pool_block_begin += num_expert_m_blocks;

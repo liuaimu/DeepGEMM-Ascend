@@ -55,9 +55,12 @@ __aicore__ inline void route(Record record, const Args& args, __gm__ float* scra
          field<bool>(record, Random), P::topk, 33, args.sym.rank_idx, scalar(record, Factor)}};
     // Multi-wave scheduler works for partial waves too. The 4-split FP32
     // scratch is token-major. Do not alias it with quantization or EP state.
+    // T96/T80 use two rows per AIV in the native Gate launcher. Larger
+    // batches iterate over multiple pairs, including the last partial pair.
+    constexpr uint32_t rows_per_tile = 2;
     mega_gate::run_mega_gate<P::logical, k, 64, 128, 256, 64, 128, 128, 2, 2, kNumAICores,
         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
-        P::topk, 0, 33, true, false, true, false, true, false, true, 4, P::splits, true>(gate);
+        P::topk, 0, 33, true, false, true, false, true, false, true, rows_per_tile, P::splits, true>(gate);
     // A standalone launch drops the final two parity tokens. Retire them here
     // before the MoE uses the same intra-block IDs in the persistent launch.
     if DG_IS_AIC {
@@ -117,9 +120,7 @@ __aicore__ inline void run(const Args& a, uint32_t rows, const Barrier& barrier)
     mega_moe::run_mega_moe<P::ranks, P::physical, 1, P::capacity, P::topk,
                            P::hidden, P::intermediate, P::low_latency, P::progress, bfloat16_t,
                            P::fused_rmsnorm, P::linear1_fp4, P::linear2_fp4,
-                           P::shared_w8a8, P::direct_routed_fp4,
-                           false, false, false, false, false, false, false,
-                           /*kResidentOffsets=*/true>(
+                           P::shared_w8a8, P::direct_routed_fp4>(
         a.y, a.expert_count, a.weights, rows, a.activation_clamp, 10.f, 10.f,
         a.sym, nullptr, 0.f);
     retire<Draft>();
