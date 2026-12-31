@@ -73,6 +73,14 @@ from ._C import (
     # Mega mHC
     mega_mhc,
     # Attention kernels
+    mega_compressor,
+    index_prolog_k,
+    mega_full_index_decode_c2,
+    mega_full_index_decode_c1,
+    mega_full_index_prefill_c1,
+    mega_full_index_prefill_c2,
+    mega_full_index_prefill_c2_dense,
+    mega_full_index_prefill_c2_nonpaged,
     index_prolog,
     index_prolog_mqa_logits_topk,
     index_prolog_paged_mqa_logits_topk,
@@ -208,3 +216,23 @@ from .locality_domain import (
 from .tilelang_ops import tf32_hc_prenorm_gemm
 
 _C.init(__version__, get_library_root_path())
+
+
+def _nonpaged_index(op):
+    def invoke(*, dense_k, dense_sf, dense_starts, dense_slots, **kwargs):
+        """Use a persistent linear mirror in addition to paged cache writes.
+
+        Supply disjoint contiguous int8 [N,64] and int16 [N,2] planes with
+        history already populated. int32 dense_starts[Q] gives the base row
+        for each query's request. int32 dense_slots[K_new] gives absolute,
+        unique output rows (-1 for padding). Keep each request in bounds
+        and update its metadata when batches change. Do not alias inputs.
+        """
+        return op(_linear=(dense_k, dense_sf, dense_starts, dense_slots), **kwargs)
+    invoke.__name__ = op.__name__ + "_nonpaged"
+    return invoke
+
+
+mega_full_index_prefill_c1_nonpaged = _nonpaged_index(mega_full_index_prefill_c1)
+mega_full_index_decode_c1_nonpaged = _nonpaged_index(mega_full_index_decode_c1)
+mega_full_index_decode_c2_nonpaged = _nonpaged_index(mega_full_index_decode_c2)
